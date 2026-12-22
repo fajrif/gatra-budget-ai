@@ -9,9 +9,10 @@ from fastapi.responses import StreamingResponse
 
 from app.core.config import settings
 from app.llm.base import LLMClient
+from app.llm.parsing import parse_llm_output
 from app.llm.provider_gemini import GeminiClient
 from app.llm.provider_openai import OpenAIClient
-from app.prompts.chat_v1 import PROMPT_VERSION, build_system_prompt
+from app.prompts.chat_v2 import PROMPT_VERSION, build_repair_prompt, build_system_prompt
 from app.schemas.chat import ChatRequest
 
 router = APIRouter(prefix="/v1", tags=["chat"])
@@ -75,12 +76,45 @@ async def chat(req: ChatRequest) -> StreamingResponse:
             }
         )
         try:
+            chunks: list[str] = []
             async for delta in client.generate_stream(
                 messages=messages,
                 model=model,
                 max_output_tokens=settings.llm_max_output_tokens,
             ):
+                chunks.append(delta)
                 yield sse({"type": "token", "request_id": request_id, "delta": delta})
+            raw = "".join(chunks)
+
+            try:
+                parsed = parse_llm_output(raw)
+            except Exception as exc:
+                # 1x repair retry (non-stream path sederhana: stream lalu kumpulkan)
+                repair_messages = [
+                    *messages,
+                    {"role": "assistant", "content": raw},
+                    {"role": "user", "content": build_repair_prompt(raw, str(exc))},
+                ]
+                repaired_chunks: list[str] = []
+                async for delta in client.generate_stream(
+                    messages=repair_messages,
+                    model=model,
+                    max_output_tokens=settings.llm_max_output_tokens,
+                ):
+                    repaired_chunks.append(delta)  # opsional: tidak perlu di-emit sebagai token
+                parsed = parse_llm_output(
+                    "".join(repaired_chunks)
+                )  # kalau masih gagal -> masuk except luar
+
+            yield sse(
+                {
+                    "type": "final",
+                    "request_id": request_id,
+                    "model": model,
+                    "prompt_version": PROMPT_VERSION,
+                    "data": parsed.model_dump(),
+                }
+            )
             yield sse({"type": "done", "request_id": request_id, "finish_reason": "stop"})
         except Exception as exc:
             logger.exception("chat_stream_error", extra={"request_id": request_id})

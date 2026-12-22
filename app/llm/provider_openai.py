@@ -6,8 +6,12 @@ from openai.types.chat import ChatCompletionMessageParam
 
 
 class OpenAIClient:
-    def __init__(self, api_key: str, base_url: str, timeout_seconds: int = 30):
-        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=timeout_seconds)
+    def __init__(self, api_key: str, base_url: str = "", timeout_seconds: int = 30):
+        self.client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=base_url or None,
+            timeout=timeout_seconds,
+        )
 
     async def generate_stream(
         self,
