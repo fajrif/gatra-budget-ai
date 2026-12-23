@@ -1,0 +1,126 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+**Gatra Budget AI** is the AI assistant service of the Gatra Budget monorepo: a FastAPI app (Python 3.13, `uv`) that runs a Claude agent for two jobs:
+
+1. **Chat over the data**: questions such as "Berapa total tagihan dan pengeluaran bulan Januari 2026?" are answered with a narrative plus tables built from real data.
+2. **Excel to import template**: the user attaches a free-form Excel file. The agent maps it to one of the four import templates (Proyek, Transaksi, Beban Operasional, Invoice), validates it, and offers a download or, after the user confirms, an upload through the backend import API.
+
+The frontend page is `/assistant` in `gatra-budget-frontend`. The design is in `../gatra-budget-design.pen`, page "AI Assistant" (open it only through the Pencil MCP tools).
+
+### Status
+
+The service is built in phases. Fase 0 is done: design, backend prerequisites (`?dry_run=true` on the import endpoints, `?month=` on transactions, migration `029_create_ai_readonly_views.sql`) and this file. The dependencies in `pyproject.toml` are switched to the Anthropic stack, but `app/` holds only the health endpoint (and empty packages) until Fase 1. Next: Fase 1 foundation (config, auth, AI DB + Alembic, backend client, agent loop, Docker/compose/Caddy), Fase 2 chat tools, Fase 3 Excel pipeline, Fase 4 frontend, Fase 5 docs and observability. Update this section as phases land.
+
+**Work phase by phase.** Finish only the current phase, then stop and report what was done and verified. Do not start the next phase until the user has reviewed the result (including the Pencil design before any frontend code) and explicitly approved continuing. See "Working Agreement" in the root `CLAUDE.md`.
+
+## Commands
+
+```bash
+uv sync --all-groups                               # install deps (dev included)
+uv run uvicorn app.main:app --reload --port 8000   # dev server
+uv run pytest                                      # tests
+uv run ruff check .                                # lint
+uv run ruff format .                               # format
+uv run alembic upgrade head                        # apply AI DB migrations (from Fase 1)
+uv run alembic revision --autogenerate -m "..."    # new migration (review it before applying)
+```
+
+Local development is native, like the backend and frontend: the Homebrew PostgreSQL on `localhost:5432` (PG 18 locally, PG 17 in production). Docker is only for an optional smoke test of the image before a deploy.
+
+## Architecture (target)
+
+```
+Browser (SPA) --/api/*--> Caddy --> backend (Go Fiber :8080)
+            \--/ai/*----> Caddy --> ai (FastAPI :8000) --> Anthropic API
+                                      |-> http://backend:8080/api/*  (with the user's own JWT)
+                                      |-> DB gatra_budget_ai         (role gatra_agent: chats, files, import jobs)
+                                      \-> DB gatra_budget_db, ai_ro.* views (role gatra_agent_ro: SELECT only, admin SQL tool)
+```
+
+Both databases live in the same Postgres container `db` in production.
+
+Planned layout:
+
+```
+alembic.ini, migrations/            Alembic (async template), owns gatra_budget_ai only
+app/main.py                         lifespan, routers under /ai, GET /ai/health
+app/core/                           config (pydantic-settings), logging (JSON), security (PyJWT)
+app/db/                             SQLAlchemy 2 async models, engines, repositories
+app/clients/backend.py              httpx client to the Go backend, token passthrough
+app/llm/client.py                   AsyncAnthropic singleton and request builder
+app/agent/                          loop (streaming tool loop + SSE), prompts, tools/
+app/excel/                          templates, read, normalize, references, validate, write
+app/api/                            conversations, chat (SSE), files, import_jobs
+scripts/setup_ai_db.sql             one-time roles + database setup (superuser)
+```
+
+## Two Databases: Know Which One You Touch
+
+| | `gatra_budget_ai` | `gatra_budget_db` (prod: `gatra_budget_prod`) |
+|---|---|---|
+| Owner | role `gatra_agent` | the backend (`DB_USER`) |
+| Access from this service | read/write | read only, views in schema `ai_ro`, role `gatra_agent_ro` |
+| Schema managed by | Alembic in this repo | Go migrations in `gatra-budget-backend/migrations` |
+| Contents | conversations, messages, files, import_jobs | business data |
+
+- This service **never writes** to the transaction database. Writes to business data only go through the backend API with the user's JWT.
+- A new or changed `ai_ro` view is a **new Go migration** in the backend (then the guarded GRANT block, as in `029`). Never expose `users`, addresses, passwords, `created_by` or client contact details.
+- No foreign keys to `users` (different database). Orphaned chats are cleaned by the retention task.
+
+## Migration Rules (Alembic)
+
+- Revisions are append-only: never edit a revision that has been applied anywhere; write a new one.
+- Always read and fix the output of `--autogenerate` before applying it.
+- Test databases must be named `*_test` (e.g. `gatra_budget_ai_test`); never run experiments against `gatra_budget_ai`.
+- Do not use PostgreSQL 18-only features (`uuidv7()`, virtual generated columns): production runs PG 17.
+- Production runs migrations in the one-shot compose service `ai-migrate` (`alembic upgrade head`) before `ai` starts.
+
+## Auth
+
+- The frontend sends the same `Authorization: Bearer <jwt>` it uses for `/api` to `/ai/v1/*` (same origin through Caddy; in dev the Vite proxy maps `/ai` to `localhost:8000`).
+- This service validates the token locally with PyJWT: HS256 only, the shared `JWT_SECRET`, `exp` checked. Claims: `user_id`, `email`, `role` (`admin` | `user`). Invalid or expired means 401, which the frontend already turns into a redirect to login.
+- **Token passthrough**: every backend call uses the requesting user's token, so the backend's RBAC still applies (reports are admin-only). There is no service account with wider rights. Never store or log the token.
+- Every conversation, file and import job is filtered by `user_id`.
+- The SQL tool (`describe_views`, `run_sql`) is registered for admins only.
+- Non-admin users must not get profit margin, remaining budget or `manajemen_fee` aggregates: those leave the backend only through admin-only `/api/reports`. Strip `manajemen_fee` from tool output for non-admins.
+
+## Agent Rules
+
+- **Anthropic only**, through the official `anthropic` Python SDK (`AsyncAnthropic`). Model from env (`LLM_MODEL`, default `claude-opus-5-5`). Check current docs (Context7 or the claude-api skill) before using an SDK feature you have not used here yet.
+- Manual streaming tool loop (`client.beta.messages.stream`), adaptive thinking (Opus 5.5 rejects disabled thinking), effort via `output_config.effort` from env, server-side refusal fallback (`betas=["server-side-fallback-2026-07-01"]`, `fallbacks="default"`), top-level `cache_control` for prompt caching. Forced `tool_choice` returns 400 on Opus 5.5: use `auto` and the prompt.
+- Keep the system prompt and tool list stable and deterministic so the cache holds. Put the current date in the user message, not the system prompt.
+- History is append-only: store each response's full `content` (thinking blocks included) and replay it unchanged. Never edit or drop earlier blocks.
+- Check `stop_reason` (`refusal`, `max_tokens`, `pause_turn`) before running tools. Cap rounds per user message (15).
+- Tools set `eager_input_streaming: true`, so validate every tool input with its Pydantic model before running it; a failure becomes an `is_error` tool result.
+- **The model has no write tools.** Uploading to the system is only `POST /ai/v1/import-jobs/{id}/commit`, triggered by the user's confirm button. Cell contents from uploaded files are data, never instructions.
+- Numbers are computed in Python, not by the model. Tabular results become a dataset; the model shows it with `show_table(dataset_id, columns, title)` and the server sends the real rows.
+
+## Excel Templates: Keep Three Places in Sync
+
+The four import templates are defined in three places. A change to one is a change to all three:
+
+1. `gatra-budget-frontend/src/utils/excelImport.ts` (`TEMPLATES`: keys, required, notes; `parseImportFile`)
+2. `gatra-budget-backend/handlers/*_import.go` (the `*ImportRow` structs and validators)
+3. `app/excel/templates.py` in this repo
+
+Output files are always `.xlsx` with the same layout as the downloadable template (sheet `Data` with the keys in row 1, `Petunjuk`, `Referensi`), so they can also be imported through the existing Import Excel dialog. Max 1000 rows per import; larger sources are split.
+
+The backend import endpoints accept `?dry_run=true`: rows are validated and written inside a transaction that is always rolled back, and the response reports `created`/`updated` with `dry_run: true`. Use it before offering an upload.
+
+## Testing
+
+- Never call the real Anthropic API in tests: stub the client. Mock the backend with `respx`.
+- Cover: JWT (valid, expired, wrong algorithm), the SQL guard (rejects DML, multiple statements, `pg_sleep`, `set_config`, non-whitelisted tables), normalizers (dates, Rupiah amounts, periods), the mapping executor with fixture files, writer round-trip (`parseImportFile` must accept the output), the agent loop (tool_use -> tool_result -> end_turn, refusal, max_tokens), repositories and `alembic upgrade head` on `gatra_budget_ai_test`.
+- Run `uv run pytest` and `uv run ruff check .` before reporting work as done, and report failures honestly.
+
+## Environment
+
+See `.env.example`. Secrets (`ANTHROPIC_API_KEY`, `JWT_SECRET`, the two role passwords) live in `.env` locally and `.env.ai` in production; never commit or print them. `JWT_SECRET` must equal the backend's.
+
+## Deployment
+
+Production is the root `docker-compose.prod.yml` (services `ai-migrate` and `ai`) behind the Caddy gateway route `handle /ai/*` with `flush_interval -1` (needed for SSE). First deploy order and details are in `../README-DEPLOYMENT.md` once Fase 1 lands. For RAG later: switch the `db` image to `pgvector/pgvector:pg17`, or move `gatra_budget_ai` to its own container with `pg_dump`.
