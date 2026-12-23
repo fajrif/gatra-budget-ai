@@ -9,4 +9,4 @@ def test_health() -> None:
     assert res.status_code == 200
     body = res.json()
     assert body["status"] == "ok"
-    assert body["app"] == "agent-harness"
+    assert body["app"] == "gatra-budget-ai"
