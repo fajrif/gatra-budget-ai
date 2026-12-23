@@ -1,16 +1,19 @@
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import pytest
 from alembic import command
 from alembic.config import Config
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import make_url, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.db.engine import create_engine, create_session_factory
 from app.models import Base
+from tests.auth import SECRET
 
 # Tests must not depend on the developer's .env. Environment variables beat .env,
 # so these values win during pytest even when .env holds other ones.
@@ -19,6 +22,19 @@ os.environ.setdefault("JWT_SECRET", "test-secret")
 
 ALEMBIC_INI = Path(__file__).resolve().parent.parent / "alembic.ini"
 TABLES = ", ".join(table.name for table in Base.metadata.sorted_tables)
+
+
+@pytest.fixture
+def client() -> Iterator[TestClient]:
+    """The real app, with the test secret. `with` runs startup and shutdown (lifespan)."""
+    # Imported here, not at the top: app.main calls get_settings() on import, which must
+    # happen after the os.environ defaults above, or the cached Settings come from .env.
+    from app.main import app
+
+    app.dependency_overrides[get_settings] = lambda: Settings(jwt_secret=SecretStr(SECRET))
+    with TestClient(app) as client:
+        yield client
+    app.dependency_overrides.clear()
 
 
 @pytest.fixture(scope="session")

@@ -1,16 +1,24 @@
 from fastapi import FastAPI
 
+from app.api.router import api_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 
 settings = get_settings()
 configure_logging(settings.log_level)
 
-# Fase 0: the OpenAI/Gemini chat endpoint was removed. The Anthropic agent,
-# auth and the /ai/v1 routers arrive in Fase 1 (see CLAUDE.md).
-app = FastAPI(title=settings.app_name)
+# Caddy (production) and the Vite proxy (dev) forward /ai/* unchanged, so every route lives
+# under /ai, the OpenAPI docs too. Without openapi_url (production) there are no docs.
+docs_enabled = settings.app_env != "production"
+app = FastAPI(
+    title=settings.app_name,
+    openapi_url="/ai/openapi.json" if docs_enabled else None,
+    docs_url="/ai/docs",
+    redoc_url=None,
+)
+app.include_router(api_router)
 
 
-@app.get("/health")
+@app.get("/ai/health")
 async def health() -> dict[str, str]:
     return {"status": "ok", "env": settings.app_env, "app": settings.app_name}
