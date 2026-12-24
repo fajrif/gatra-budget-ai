@@ -1,5 +1,3 @@
-from collections.abc import Callable
-
 import httpx2
 import pytest
 
@@ -7,19 +5,6 @@ from app.clients.backend import BackendClient, BackendError, BackendUnavailable
 
 BASE_URL = "http://backend.test"
 TOKEN = "the-users-jwt"
-
-Handler = Callable[[httpx2.Request], httpx2.Response]
-
-
-def backend(handler: Handler) -> BackendClient:
-    """A BackendClient whose requests go to `handler` instead of the network."""
-    return BackendClient(
-        httpx2.AsyncClient(base_url=BASE_URL, transport=httpx2.MockTransport(handler))
-    )
-
-
-def answer(status_code: int, body: object) -> Handler:
-    return lambda request: httpx2.Response(status_code, json=body)
 
 
 async def test_get_sends_the_users_token_and_returns_json() -> None:
@@ -29,8 +14,12 @@ async def test_get_sends_the_users_token_and_returns_json() -> None:
         sent.append(request)
         return httpx2.Response(200, json={"data": [{"id": 1}]})
 
+    client = BackendClient(
+        httpx2.AsyncClient(base_url=BASE_URL, transport=httpx2.MockTransport(handler))
+    )
+
     params = {"page": 1, "project_id": None}
-    result = await backend(handler).get("/api/projects", TOKEN, params=params)
+    result = await client.get("/api/projects", TOKEN, params=params)
 
     assert result == {"data": [{"id": 1}]}
     assert sent[0].headers["Authorization"] == f"Bearer {TOKEN}"
@@ -38,7 +27,12 @@ async def test_get_sends_the_users_token_and_returns_json() -> None:
 
 
 async def test_error_status_carries_the_backends_message() -> None:
-    client = backend(answer(403, {"error": "Admin access required"}))
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(403, json={"error": "Admin access required"})
+
+    client = BackendClient(
+        httpx2.AsyncClient(base_url=BASE_URL, transport=httpx2.MockTransport(handler))
+    )
 
     with pytest.raises(BackendError) as exc_info:
         await client.get("/api/reports/monthly", TOKEN)
@@ -49,7 +43,13 @@ async def test_error_status_carries_the_backends_message() -> None:
 
 async def test_import_422_exposes_the_row_errors() -> None:
     errors = [{"row": 2, "field": "no_sp2k", "message": "No SP2K wajib diisi"}]
-    client = backend(answer(422, {"error": "Validasi import gagal", "errors": errors}))
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(422, json={"error": "Validasi import gagal", "errors": errors})
+
+    client = BackendClient(
+        httpx2.AsyncClient(base_url=BASE_URL, transport=httpx2.MockTransport(handler))
+    )
 
     with pytest.raises(BackendError) as exc_info:
         await client.post(
@@ -60,7 +60,12 @@ async def test_import_422_exposes_the_row_errors() -> None:
 
 
 async def test_non_json_error_falls_back_to_the_reason_phrase() -> None:
-    client = backend(lambda request: httpx2.Response(502, text="<html>Bad Gateway</html>"))
+    def _bad_gateway(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(502, text="<html>Bad Gateway</html>")
+
+    client = BackendClient(
+        httpx2.AsyncClient(base_url=BASE_URL, transport=httpx2.MockTransport(_bad_gateway))
+    )
 
     with pytest.raises(BackendError) as exc_info:
         await client.get("/api/projects", TOKEN)
@@ -72,5 +77,9 @@ async def test_no_answer_raises_backend_unavailable() -> None:
     def handler(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ConnectError("connection refused", request=request)
 
+    client = BackendClient(
+        httpx2.AsyncClient(base_url=BASE_URL, transport=httpx2.MockTransport(handler))
+    )
+
     with pytest.raises(BackendUnavailable):
-        await backend(handler).get("/api/projects", TOKEN)
+        await client.get("/api/projects", TOKEN)
