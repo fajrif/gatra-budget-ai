@@ -2,9 +2,11 @@ import os
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
+import httpx2
 import pytest
 from alembic import command
 from alembic.config import Config
+from asgi_lifespan import LifespanManager
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import make_url, text
@@ -13,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from app.core.config import Settings, get_settings
 from app.db.engine import create_engine, create_session_factory
 from app.models import Base
-from tests.auth import SECRET
+from tests.auth import SECRET, bearer, make_token
 
 # Tests must not depend on the developer's .env. Environment variables beat .env,
 # so these values win during pytest even when .env holds other ones.
@@ -76,3 +78,25 @@ async def db_engine(test_database_url: str, alembic_config: Config) -> AsyncIter
 async def db_session(db_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
     async with create_session_factory(db_engine)() as session:
         yield session
+
+
+@pytest.fixture
+async def api(test_database_url: str, db_engine: AsyncEngine) -> AsyncIterator[httpx2.AsyncClient]:
+    """The real app on the migrated test database, called in-process as the user USER_ID.
+
+    Async, so a test can also use db_session in the same event loop. LifespanManager runs
+    startup and shutdown (the engine); db_engine empties the tables afterwards.
+    """
+    from app.main import app
+
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        jwt_secret=SecretStr(SECRET), ai_database_url=SecretStr(test_database_url)
+    )
+    async with LifespanManager(app) as manager:
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=manager.app),
+            base_url="http://test",
+            headers=bearer(make_token()),
+        ) as client:
+            yield client
+    app.dependency_overrides.clear()

@@ -34,7 +34,9 @@ class Message(Base):
     role: Mapped[str] = mapped_column(String(16))
     kind: Mapped[str] = mapped_column(String(16))
     api_content: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)
-    display: Mapped[Any | None] = mapped_column(JSONB)
+    # none_as_null: Python None is stored as SQL NULL, not as the JSON value null, so
+    # "display IS NOT NULL" finds exactly the messages that have one.
+    display: Mapped[Any | None] = mapped_column(JSONB(none_as_null=True))
     search_text: Mapped[str] = mapped_column(Text, server_default="")
     model: Mapped[str | None] = mapped_column(String(100))
     stop_reason: Mapped[str | None] = mapped_column(String(50))
