@@ -1,0 +1,88 @@
+"""A stand-in for the Claude API: queued streamed answers, and a record of every request.
+
+It plugs into the real AsyncAnthropic through httpx2.MockTransport, so the SDK's own stream
+parsing and error mapping are part of the test.
+"""
+
+import json
+from typing import Any
+
+import httpx2
+from anthropic import AsyncAnthropic
+
+
+def _sse(events: list[dict[str, Any]]) -> bytes:
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+
+
+class FakeClaude:
+    def __init__(self) -> None:
+        self.responses: list[httpx2.Response] = []
+        self.requests: list[httpx2.Request] = []
+
+    def answer(self, *chunks: str, stop_reason: str = "end_turn") -> None:
+        """Queue a streamed answer: a (hidden) thinking block, then text in these chunks."""
+        message = {
+            "id": "msg_test",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-5",
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 12, "output_tokens": 1},
+        }
+        thinking = {"type": "thinking", "thinking": "", "signature": ""}
+        events = [
+            {"type": "message_start", "message": message},
+            {"type": "content_block_start", "index": 0, "content_block": thinking},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": "sig-1"},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {"type": "text", "text": ""},
+            },
+            *(
+                {
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": {"type": "text_delta", "text": c},
+                }
+                for c in chunks
+            ),
+            {"type": "content_block_stop", "index": 1},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                "usage": {"output_tokens": 7},
+            },
+            {"type": "message_stop"},
+        ]
+        self.responses.append(
+            httpx2.Response(
+                200, headers={"content-type": "text/event-stream"}, content=_sse(events)
+            )
+        )
+
+    def fail(self, status_code: int, error_type: str) -> None:
+        """Queue an API error, e.g. 529 overloaded_error."""
+        body = {"type": "error", "error": {"type": error_type, "message": "test"}}
+        self.responses.append(httpx2.Response(status_code, json=body))
+
+    def body(self, index: int = -1) -> dict[str, Any]:
+        """The JSON body of a request that was sent (the last one by default)."""
+        return json.loads(self.requests[index].content)
+
+    def client(self) -> AsyncAnthropic:
+        def handle(request: httpx2.Request) -> httpx2.Response:
+            self.requests.append(request)
+            return self.responses.pop(0)
+
+        http = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+        # max_retries=0: a queued error is answered once, not retried by the SDK.
+        return AsyncAnthropic(api_key="test-key", http_client=http, max_retries=0)

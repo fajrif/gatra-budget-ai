@@ -1,23 +1,61 @@
+from functools import lru_cache
+from pathlib import Path
+from typing import Annotated, Literal
+
+from fastapi import Depends
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 
 class Settings(BaseSettings):
-    app_env: str = "local"
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", env_ignore_empty=True, extra="ignore"
+    )
+
+    # App
+    app_env: Literal["local", "test", "production"] = "local"
     app_name: str = "gatra-budget-ai"
-    log_level: str = "INFO"
+    log_level: LogLevel = "INFO"
 
-    llm_provider: str = "openai"
-    llm_api_key: str = ""
-    llm_model: str = "gpt-4o-mini"
-    llm_base_url: str = ""
-    llm_fallback_model: str = "gpt-4o-mini"
-    llm_timeout_seconds: int = 30
-    llm_max_output_tokens: int = 800
+    # Anthropic. None: the SDK resolves credentials itself (Segmen 10).
+    anthropic_api_key: SecretStr | None = None
+    llm_model: str = "claude-opus-5-5"
 
-    database_url: str = "postgresql+psycopg://agent:agent@localhost:5432/gatra_budget_db"
-    redis_url: str = "redis://localhost:6379/0"
+    # Auth: must equal the backend's JWT_SECRET (HS256). Required, no default.
+    jwt_secret: SecretStr = Field(min_length=1)
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    # Go backend, called with the user's own token.
+    backend_base_url: str = "http://localhost:8080"
+    backend_timeout_seconds: float = Field(default=30, gt=0)
+
+    # Databases. SecretStr because the URLs carry passwords.
+    ai_database_url: SecretStr = SecretStr(
+        "postgresql+psycopg://gatra_agent@localhost:5432/gatra_budget_ai"
+    )
+    ai_readonly_database_url: SecretStr | None = None
+    test_ai_database_url: SecretStr | None = None
+
+    # Uploaded files.
+    ai_data_dir: Path = Path("data")
+    ai_max_upload_mb: int = Field(default=10, gt=0)
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _uppercase_log_level(cls, value: object) -> object:
+        return value.upper() if isinstance(value, str) else value
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return self.ai_max_upload_mb * 1024 * 1024
 
 
-settings = Settings()
+@lru_cache
+def get_settings() -> Settings:
+    # Pyright only sees the class fields, not that pydantic-settings fills jwt_secret
+    # from the environment, so it reports the missing argument. The check runs at startup.
+    return Settings()  # pyright: ignore[reportCallIssue]
+
+
+SettingsDep = Annotated[Settings, Depends(get_settings)]

@@ -1,7 +1,7 @@
 [project]
-name = "agent-harness"
+name = "gatra-budget-ai"
 version = "0.1.0"
-description = "Learning project: production-style AI agent harness"
+description = "AI assistant (agent harness) for Gatra Budget: Excel-to-template conversion and data chat"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
@@ -9,13 +9,22 @@ dependencies = [
   "uvicorn[standard]>=0.34.0",
   "pydantic>=2.10.0",
   "pydantic-settings>=2.7.0",
-  "httpx>=0.28.0",
-  "openai>=1.60.0",
-  "google-genai"
+  "anthropic>=2.24",
+  "sqlalchemy[asyncio]>=2.0",
+  "alembic>=1.20.0,!=1.20.1", # 1.20.1 fails on import (circular import in autogenerate.compare)
+  "psycopg[binary,pool]>=3.2",
+  "pyjwt>=2.10",
+  "python-multipart>=0.0.37",
+  "python-calamine>=0.11.0",
+  "openpyxl>=3.1",
+  "rapidfuzz>=4.0.1",
+  "sqlglot>=30.41.0",
+  "httpx2>=2.18.1",
 ]
 
 [dependency-groups]
 dev = [
+  "asgi-lifespan>=2.1.0",
   "pytest>=8.3.0",
   "pytest-asyncio>=0.25.0",
   "ruff>=0.9.0",
@@ -23,6 +32,7 @@ dev = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [tool.ruff]
@@ -31,3 +41,7 @@ line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.pyright]
+venvPath = "."
+venv = ".venv"
