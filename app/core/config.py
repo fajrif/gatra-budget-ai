@@ -7,6 +7,7 @@ from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+Effort = Literal["low", "medium", "high", "xhigh", "max"]
 
 
 class Settings(BaseSettings):
@@ -21,7 +22,8 @@ class Settings(BaseSettings):
 
     # Anthropic. None: the SDK resolves credentials itself (Segmen 10).
     anthropic_api_key: SecretStr | None = None
-    llm_model: str = "claude-opus-5-5"
+    llm_model: str = "claude-haiku-5-5"
+    llm_effort: Effort = "low"
 
     # Auth: must equal the backend's JWT_SECRET (HS256). Required, no default.
     jwt_secret: SecretStr = Field(min_length=1)

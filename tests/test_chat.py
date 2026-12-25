@@ -3,9 +3,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx2
+import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Conversation
+from app.models import Conversation, Message
 from tests.auth import USER_ID
 from tests.fake_claude import FakeClaude
 
@@ -58,7 +60,6 @@ async def test_history_is_sent_back_unchanged(
 
     first, second = fake_claude.body(0), fake_claude.body(1)
     assert second["thinking"]["block_binding"] == {"prefix_mismatch_behavior": "drop_block"}
-    assert second["fallbacks"] == "default"
     # Append-only: the first request's messages, the stored answer with its thinking block
     # (signature included) exactly as received, then the new question.
     assert second["messages"] == [
@@ -116,3 +117,47 @@ async def test_an_empty_message_is_rejected(api: httpx2.AsyncClient) -> None:
     body = response.json()
     assert body["error"] == "Data permintaan tidak valid"
     assert body["errors"][0]["loc"] == ["body", "message"]
+
+
+@pytest.mark.parametrize(("chosen", "used"), [(None, "low"), ("high", "high")])
+async def test_haiku_gets_the_chosen_effort_and_no_fallback(
+    api: httpx2.AsyncClient,
+    fake_claude: FakeClaude,
+    db_session: AsyncSession,
+    chosen: str | None,
+    used: str,
+) -> None:
+    fake_claude.answer("Oke")
+    conversation_id = await new_conversation(api)
+
+    await api.post(f"{URL}/{conversation_id}/chat", json={"message": "Halo", "effort": chosen})
+
+    body = fake_claude.body()
+    assert (body["model"], body["output_config"]) == ("claude-haiku-5-5", {"effort": used})
+    assert "fallbacks" not in body  # Haiku 5.5 has no server-side fallback
+    assert fake_claude.betas() == ["thinking-binding-controls-2026-08-01"]
+    stored = await db_session.scalar(select(Message.effort).where(Message.role == "assistant"))
+    assert stored == used
+
+
+async def test_sonnet_gets_the_server_side_fallback(
+    api: httpx2.AsyncClient, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LLM_MODEL", "claude-sonnet-5-6")  # Settings are read per request
+    fake_claude.answer("Oke")
+    conversation_id = await new_conversation(api)
+
+    await api.post(f"{URL}/{conversation_id}/chat", json={"message": "Halo"})
+
+    assert fake_claude.body()["fallbacks"] == "default"
+    assert "server-side-fallback-2026-07-01" in fake_claude.betas()
+
+
+async def test_an_unknown_effort_is_rejected(api: httpx2.AsyncClient) -> None:
+    conversation_id = await new_conversation(api)
+
+    body = {"message": "Halo", "effort": "turbo"}
+    response = await api.post(f"{URL}/{conversation_id}/chat", json=body)
+
+    assert response.status_code == 422
+    assert response.json()["errors"][0]["loc"] == ["body", "effort"]

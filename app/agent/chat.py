@@ -1,7 +1,7 @@
 """One chat turn, without tools yet: stream Claude's answer as SSE events and store it.
 
 The history sent to Claude only grows (append-only): every message goes back exactly as it was
-sent or received, thinking blocks included. Claude Opus 5.5 ties each thinking block to the
+sent or received, thinking blocks included. Claude Haiku 5.5 ties each thinking block to the
 conversation before it, so editing an earlier message would invalidate the blocks after it.
 """
 
@@ -13,25 +13,27 @@ from typing import Any
 
 import anthropic
 import anyio
+from anthropic import omit
 from anthropic.types.beta import BetaMessage, BetaThinkingConfigParam
 from fastapi.sse import ServerSentEvent
 from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.prompts import SYSTEM_PROMPT
+from app.core.config import Effort
 from app.models import Conversation, Message
 from app.repositories import conversations, messages
 
 logger = logging.getLogger(__name__)
 
 MAX_TOKENS = 16_000  # the hidden thinking counts toward it too
-EFFORT = "medium"
-BETAS = [
-    "server-side-fallback-2026-07-01",  # fallbacks="default"
-    "thinking-binding-controls-2026-08-01",  # thinking.block_binding
-]
+THINKING_BETA = "thinking-binding-controls-2026-08-01"  # thinking.block_binding
+FALLBACK_BETA = "server-side-fallback-2026-07-01"  # fallbacks="default"
+# Models that accept server-side fallback (docs: Server-side fallback, Availability).
+# Haiku 5.5 is not one of them: a refusal there ends the turn with REFUSED.
+FALLBACK_MODELS = {"claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5"}
 # Prefix-bound thinking blocks that no longer match (e.g. after SYSTEM_PROMPT changed) are
-# dropped instead of failing the request. Thinking itself is always on for Opus 5.5.
+# dropped instead of failing the request. Thinking itself is always on for Haiku 5.5.
 THINKING: BetaThinkingConfigParam = {
     "type": "adaptive",
     "block_binding": {"prefix_mismatch_behavior": "drop_block"},
@@ -47,6 +49,7 @@ class Turn:
     conversation_id: uuid.UUID
     user_message: Message
     model: str
+    effort: Effort
 
 
 def title_from(text: str) -> str:
@@ -71,6 +74,7 @@ async def run_turn(
     text = ""  # the answer so far; kept when the turn ends early
     final: BetaMessage | None = None
     notice: dict[str, Any] | None = None
+    fallback = turn.model in FALLBACK_MODELS
     try:
         async with client.beta.messages.stream(
             model=turn.model,
@@ -78,10 +82,11 @@ async def run_turn(
             system=SYSTEM_PROMPT,
             messages=await messages.api_history(session, turn.conversation_id),
             thinking=THINKING,
-            output_config={"effort": EFFORT},
+            output_config={"effort": turn.effort},  # a change resets the history cache
             cache_control={"type": "ephemeral"},  # the growing history is read from cache
-            fallbacks="default",  # if the model declines, the API retries on a fallback model
-            betas=BETAS,
+            # If the model declines, the API retries on a fallback model (not on Haiku).
+            fallbacks="default" if fallback else omit,
+            betas=[THINKING_BETA, FALLBACK_BETA] if fallback else [THINKING_BETA],
         ) as stream:
             async for delta in stream.text_stream:
                 text += delta
@@ -151,6 +156,7 @@ async def _save_answer(
             display={"parts": parts, "status": status},
             search_text=text,
             model=final.model if final else turn.model,
+            effort=turn.effort,
             stop_reason=final.stop_reason if final else None,
             usage=final.usage.to_dict() if final else None,
         )

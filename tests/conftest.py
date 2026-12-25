@@ -24,6 +24,8 @@ from tests.fake_claude import FakeClaude
 # so these values win during pytest even when .env holds other ones.
 os.environ.setdefault("APP_ENV", "test")
 os.environ.setdefault("JWT_SECRET", "test-secret")
+os.environ.setdefault("LLM_MODEL", "claude-haiku-5-5")
+os.environ.setdefault("LLM_EFFORT", "low")
 
 ALEMBIC_INI = Path(__file__).resolve().parent.parent / "alembic.ini"
 TABLES = ", ".join(table.name for table in Base.metadata.sorted_tables)

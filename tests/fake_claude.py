@@ -26,7 +26,7 @@ class FakeClaude:
             "id": "msg_test",
             "type": "message",
             "role": "assistant",
-            "model": "claude-opus-5-5",
+            "model": "claude-haiku-5-5",
             "content": [],
             "stop_reason": None,
             "stop_sequence": None,
@@ -77,6 +77,10 @@ class FakeClaude:
     def body(self, index: int = -1) -> dict[str, Any]:
         """The JSON body of a request that was sent (the last one by default)."""
         return json.loads(self.requests[index].content)
+
+    def betas(self, index: int = -1) -> list[str]:
+        """The anthropic-beta header of a request that was sent, as a list."""
+        return self.requests[index].headers.get("anthropic-beta", "").split(",")
 
     def client(self) -> AsyncAnthropic:
         def handle(request: httpx2.Request) -> httpx2.Response:

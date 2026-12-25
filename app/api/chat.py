@@ -51,7 +51,8 @@ async def start_turn(
         conversation.title = title_from(body.message)
     conversation.last_message_at = datetime.now(UTC)
     await session.commit()  # the lock and the message in one transaction
-    return Turn(conversation.id, user_message, settings.llm_model)
+    effort = body.effort or settings.llm_effort
+    return Turn(conversation.id, user_message, settings.llm_model, effort)
 
 
 @router.post("/{conversation_id}/chat", response_class=EventSourceResponse)
