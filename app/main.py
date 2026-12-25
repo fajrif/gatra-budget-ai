@@ -2,6 +2,7 @@ from fastapi import FastAPI
 
 from app.api.router import api_router
 from app.core.config import get_settings
+from app.core.errors import install_error_handlers
 from app.core.logging import configure_logging
 
 settings = get_settings()
@@ -16,6 +17,7 @@ app = FastAPI(
     docs_url="/ai/docs",
     redoc_url=None,
 )
+install_error_handlers(app)
 app.include_router(api_router)
 
 

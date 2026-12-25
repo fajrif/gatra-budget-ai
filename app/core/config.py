@@ -1,7 +1,8 @@
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
+from fastapi import Depends
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -55,3 +56,6 @@ def get_settings() -> Settings:
     # Pyright only sees the class fields, not that pydantic-settings fills jwt_secret
     # from the environment, so it reports the missing argument. The check runs at startup.
     return Settings()  # pyright: ignore[reportCallIssue]
+
+
+SettingsDep = Annotated[Settings, Depends(get_settings)]

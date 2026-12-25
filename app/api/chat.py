@@ -1,0 +1,65 @@
+"""POST /ai/v1/conversations/{id}/chat: send a message, receive the answer as SSE events."""
+
+from collections.abc import AsyncIterable
+from contextlib import aclosing
+from datetime import UTC, datetime
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.sse import EventSourceResponse, ServerSentEvent
+
+from app.agent.chat import Turn, run_turn, title_from
+from app.api.conversations import OwnedConversationDep
+from app.core.config import SettingsDep
+from app.db.engine import SessionDep
+from app.llm.client import AnthropicDep
+from app.models import Message
+from app.repositories import conversations, messages
+from app.schemas.chat import ChatRequest
+from app.schemas.conversation import NEW_TITLE
+
+router = APIRouter(prefix="/conversations", tags=["chat"])
+
+
+async def start_turn(
+    conversation: OwnedConversationDep,
+    body: ChatRequest,
+    session: SessionDep,
+    settings: SettingsDep,
+) -> Turn:
+    """Lock the conversation and store the user's message, before the stream starts: an error
+    raised here is still an ordinary JSON response (400/404/409)."""
+    if body.file_ids:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Lampiran file belum didukung")
+    if not await conversations.lock_turn(session, conversation.id):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, detail="Percakapan ini masih menjawab pesan sebelumnya"
+        )
+
+    seq = await messages.next_seq(session, conversation.id)
+    user_message = Message(
+        conversation_id=conversation.id,
+        seq=seq,
+        role="user",
+        kind="user",
+        api_content=[{"type": "text", "text": body.message}],
+        display={"text": body.message, "files": []},
+        search_text=body.message,
+    )
+    session.add(user_message)
+    if seq == 1 and conversation.title == NEW_TITLE:
+        conversation.title = title_from(body.message)
+    conversation.last_message_at = datetime.now(UTC)
+    await session.commit()  # the lock and the message in one transaction
+    return Turn(conversation.id, user_message, settings.llm_model)
+
+
+@router.post("/{conversation_id}/chat", response_class=EventSourceResponse)
+async def chat(
+    turn: Annotated[Turn, Depends(start_turn)], session: SessionDep, client: AnthropicDep
+) -> AsyncIterable[ServerSentEvent]:
+    # aclosing: when this stream is closed early (the user pressed stop), run_turn is closed
+    # right away too, so its cleanup runs now and not whenever it is garbage collected.
+    async with aclosing(run_turn(session, client, turn)) as events:
+        async for event in events:
+            yield event

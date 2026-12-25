@@ -1,9 +1,10 @@
 """Conversation queries. Functions that take a user_id only ever see that user's rows."""
 
 import uuid
+from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import ScalarSelect, func, null, select
+from sqlalchemy import ScalarSelect, func, null, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Conversation, Message, StoredFile
@@ -95,14 +96,44 @@ async def get_summary(session: AsyncSession, conversation_id: uuid.UUID) -> Conv
     return ConversationOut.build(conversation, count, filename)
 
 
+def shown(message: Message) -> dict[str, Any]:
+    """A message as the frontend shows it: its display JSON plus id, role and created_at."""
+    return {
+        "id": str(message.id),
+        "role": message.role,
+        "created_at": message.created_at,
+        **(message.display or {}),
+    }
+
+
 async def shown_messages(session: AsyncSession, conversation_id: uuid.UUID) -> list[dict[str, Any]]:
     stmt = (
         select(Message)
         .where(Message.conversation_id == conversation_id, SHOWN)
         .order_by(Message.seq)
     )
-    messages = await session.scalars(stmt)
-    return [
-        {"id": str(m.id), "role": m.role, "created_at": m.created_at, **(m.display or {})}
-        for m in messages
-    ]
+    return [shown(m) for m in await session.scalars(stmt)]
+
+
+STALE_TURN = timedelta(minutes=10)
+
+
+async def lock_turn(session: AsyncSession, conversation_id: uuid.UUID) -> bool:
+    """Mark a chat turn as running, unless one already is; False if one is.
+
+    One UPDATE, so it is atomic: of two tabs sending at once, the second waits for the first
+    to commit and then no longer matches. A lock older than STALE_TURN was left by a crashed
+    process and is taken over.
+    """
+    stmt = (
+        update(Conversation)
+        .where(
+            Conversation.id == conversation_id,
+            Conversation.turn_started_at.is_(None)
+            | (Conversation.turn_started_at < func.now() - STALE_TURN),
+        )
+        .values(turn_started_at=func.now())
+        .returning(Conversation.id)
+        .execution_options(synchronize_session=False)
+    )
+    return (await session.execute(stmt)).first() is not None

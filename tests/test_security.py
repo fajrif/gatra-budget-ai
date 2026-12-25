@@ -23,7 +23,7 @@ def test_valid_token_returns_the_user(client: TestClient) -> None:
 def test_missing_header_is_401(client: TestClient) -> None:
     response = client.get("/ai/v1/me")
     assert response.status_code == 401
-    assert response.json() == {"detail": "Missing authorization header"}
+    assert response.json() == {"error": "Missing authorization header"}
     assert response.headers["www-authenticate"] == "Bearer"
 
 
@@ -44,7 +44,7 @@ def test_missing_header_is_401(client: TestClient) -> None:
 def test_bad_tokens_are_401(token: str, client: TestClient) -> None:
     response = client.get("/ai/v1/me", headers=bearer(token))
     assert response.status_code == 401
-    assert response.json() == {"detail": "Invalid or expired token"}
+    assert response.json() == {"error": "Invalid or expired token"}
 
 
 async def test_require_admin_rejects_a_user() -> None:

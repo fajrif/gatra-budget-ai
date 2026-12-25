@@ -2,8 +2,9 @@
 
 from fastapi import APIRouter
 
-from app.api import conversations, me
+from app.api import chat, conversations, me
 
 api_router = APIRouter(prefix="/ai/v1")
 api_router.include_router(me.router)
 api_router.include_router(conversations.router)
+api_router.include_router(chat.router)
