@@ -356,3 +356,26 @@ async def test_text_of_the_next_round_starts_a_new_paragraph(
     assert shown["parts"] == [
         {"type": "text", "text": "Ini tabelnya.\n\nDatanya perlu diambil ulang."}
     ]
+
+
+async def test_a_report_refused_by_the_backend_shows_as_forbidden(
+    api: httpx2.AsyncClient, fake_claude: FakeClaude, fake_backend: FakeBackend
+) -> None:
+    # The test user is not an admin: the backend answers 403, as it does for /api/reports.
+    fake_backend.reply("/api/reports/monthly", {"error": "Admin access required"}, 403)
+    fake_claude.call_tool("get_monthly_report", {"year": 2026})
+    fake_claude.answer("Laporan ini hanya untuk admin.")
+    conversation_id = await new_conversation(api)
+
+    body = {"message": "Berapa margin tahun ini?"}
+    stream = events(await api.post(f"{URL}/{conversation_id}/chat", json=body))
+
+    assert stream[2] == (
+        "tool_end",
+        {"id": "toolu_1", "status": "forbidden", "label": "Laporan bulanan"},
+    )
+    result = fake_claude.body(1)["messages"][-1]["content"][0]
+    assert result["is_error"] is True
+    assert "403" in result["content"]
+    shown = (await api.get(f"{URL}/{conversation_id}/messages")).json()["messages"][-1]
+    assert shown["parts"][0]["status"] == "forbidden"

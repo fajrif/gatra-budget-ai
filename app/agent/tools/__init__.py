@@ -8,6 +8,12 @@ from app.agent.tools.invoices import LIST_INVOICES
 from app.agent.tools.master_data import LIST_MASTER_DATA, LIST_PROJECT_GROUPS
 from app.agent.tools.projects import LIST_PROJECTS
 from app.agent.tools.registry import Tool
+from app.agent.tools.reports import (
+    GET_MONTHLY_REPORT,
+    GET_OPERATIONAL_SUMMARY,
+    GET_PROJECT_SUMMARY,
+    GET_PROJECTS_SUMMARY,
+)
 from app.agent.tools.tables import SHOW_TABLE
 from app.agent.tools.transactions import LIST_TRANSACTIONS
 
@@ -20,6 +26,10 @@ TOOLS: dict[str, Tool[Any]] = {
         LIST_TRANSACTIONS,
         LIST_COST_OPERATIONS,
         LIST_MASTER_DATA,
+        GET_MONTHLY_REPORT,
+        GET_PROJECTS_SUMMARY,
+        GET_PROJECT_SUMMARY,
+        GET_OPERATIONAL_SUMMARY,
         SHOW_TABLE,
     ]
 }

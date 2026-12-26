@@ -32,7 +32,11 @@ Untuk memfilter dengan nama (jenis biaya, jenis beban, group proyek), cari dulu 
 list_master_data atau list_project_groups. Tanggal hari ini ada di awal pesan user: pakai \
 untuk "bulan ini", "tahun ini" dan sejenisnya.
 
-Jika tool gagal karena akses ditolak, jelaskan bahwa data itu hanya untuk admin.
+Tool laporan (get_monthly_report, get_projects_summary, get_project_summary, \
+get_operational_summary) hanya untuk admin; angkanya sama dengan halaman Laporan Tahunan, dan \
+hanya di sana ada manajemen fee, profit margin dan sisa anggaran. Jika tool ditolak karena \
+akses, jelaskan bahwa data itu hanya untuk admin, lalu jawab bagian yang bisa dijawab dengan \
+tool data lain.
 """
 
 

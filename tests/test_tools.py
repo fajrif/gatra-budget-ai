@@ -167,3 +167,66 @@ async def test_project_groups_carry_their_totals(
 
     assert output["project_groups"][0]["jumlah_proyek"] == 3
     assert output["total_nilai"] == 2_000_000_000
+
+
+def month_row(month: str, **figures: float) -> dict[str, Any]:
+    keys = ("pengeluaran", "operasional", "total_pengeluaran", "tagihan", "penerimaan")
+    rest = ("potongan", "manajemen_fee", "selisih")
+    return {"month": month, **dict.fromkeys(keys + rest, 0), **figures}
+
+
+async def test_monthly_report_passes_the_backend_figures_on(
+    ctx: ToolContext, fake_backend: FakeBackend
+) -> None:
+    rows = [month_row("2026-01", tagihan=390_000_000), month_row("2026-02", pengeluaran=5)]
+    totals = month_row("", tagihan=390_000_000, pengeluaran=5)
+    report = {"year": 2026, "rows": rows, "totals": totals}
+    fake_backend.reply("/api/reports/monthly", report)
+
+    output = await run(ctx, "get_monthly_report", year=2026, basis="periode")
+
+    sent = fake_backend.requests[0].url.params
+    assert (sent["year"], sent["basis"]) == ("2026", "periode")
+    assert "project_id" not in sent
+    assert output["months"][0]["bulan"] == "2026-01"
+    assert output["totals"]["tagihan"] == 390_000_000
+    assert ctx.datasets["toolu_1"] == output["months"]
+
+
+async def test_projects_summary_is_totalled_here(
+    ctx: ToolContext, fake_backend: FakeBackend
+) -> None:
+    def summary(id: str, nilai: float, realisasi: float, fee: float) -> dict[str, Any]:
+        return {
+            "project_id": id,
+            "no_sp2k": f"SP2K/{id}",
+            "judul_pekerjaan": f"Proyek {id}",
+            "contract_status": "ongoing",
+            "nilai_pekerjaan": nilai,
+            "total_realisasi": realisasi,
+            "remaining_budget": nilai - realisasi,
+            "absorption_pct": realisasi / nilai * 100,
+            "absorption_alert": realisasi / nilai > 0.8,
+            "total_invoice": 0,
+            "total_kliring": 0,
+            "total_penerimaan": 0,
+            "total_potongan": 0,
+            "total_outstanding": 0,
+            "total_manajemen_fee": fee,
+            "profit_margin": fee,
+        }
+
+    items = [summary("a", 300, 100, 10), summary("b", 200, 190, 5.5)]
+    fake_backend.reply("/api/reports/projects-summary", {"projects_summary": items})
+
+    output = await run(ctx, "get_projects_summary")
+
+    first = output["projects"][0]
+    assert (first["status_kontrak"], first["serapan_pct"], first["sisa_anggaran"]) == (
+        "Berjalan",
+        33.3,
+        200,
+    )
+    assert output["projects"][1]["serapan_di_atas_80"] is True
+    assert output["totals"]["sisa_anggaran"] == 210
+    assert output["totals"]["profit_margin"] == 15.5
