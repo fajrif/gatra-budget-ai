@@ -9,9 +9,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.prompts import today_note
 from app.models import Conversation, Message
-from tests.auth import USER_ID
+from tests.auth import USER_ID, bearer, make_token
 from tests.fake_backend import FakeBackend
 from tests.fake_claude import FakeClaude
+from tests.fake_readonly import FakeReadOnlyDB
 
 URL = "/ai/v1/conversations"
 
@@ -379,3 +380,83 @@ async def test_a_report_refused_by_the_backend_shows_as_forbidden(
     assert "403" in result["content"]
     shown = (await api.get(f"{URL}/{conversation_id}/messages")).json()["messages"][-1]
     assert shown["parts"][0]["status"] == "forbidden"
+
+
+ADMIN = bearer(make_token(role="admin"))  # the same user, signed in as an admin
+
+
+async def test_only_admins_get_the_sql_tools(
+    api: httpx2.AsyncClient, fake_claude: FakeClaude
+) -> None:
+    fake_claude.answer("Halo")
+    fake_claude.answer("Halo")
+    conversation_id = await new_conversation(api)
+
+    await api.post(f"{URL}/{conversation_id}/chat", json={"message": "Halo"})
+    await api.post(f"{URL}/{conversation_id}/chat", json={"message": "Halo"}, headers=ADMIN)
+
+    user_tools, admin_tools = ([t["name"] for t in fake_claude.body(i)["tools"]] for i in (0, 1))
+    assert "run_sql" not in user_tools
+    assert admin_tools == [*user_tools[:-1], "describe_views", "run_sql", "show_table"]
+
+
+async def test_sql_rows_become_a_table_and_the_query_is_capped(
+    api: httpx2.AsyncClient, fake_claude: FakeClaude, fake_readonly: FakeReadOnlyDB
+) -> None:
+    fake_readonly.reply(["status", "jumlah"], [("Kliring", 40), ("Submit", 9)])
+    query = "SELECT status, COUNT(*) AS jumlah FROM invoices GROUP BY status"
+    fake_claude.call_tool("run_sql", {"query": query}, tool_id="toolu_1")
+    columns = [
+        {"key": "status", "label": "Status"},
+        {"key": "jumlah", "label": "Jumlah", "type": "number"},
+    ]
+    table_input = {"dataset_id": "toolu_1", "title": "Invoice", "columns": columns}
+    fake_claude.call_tool("show_table", {**table_input, "total_of": ["jumlah"]}, tool_id="toolu_2")
+    fake_claude.answer("Ada 49 invoice.")
+    conversation_id = await new_conversation(api)
+
+    body = {"message": "Berapa invoice per status?"}
+    stream = events(await api.post(f"{URL}/{conversation_id}/chat", json=body, headers=ADMIN))
+
+    assert stream[2] == ("tool_end", {"id": "toolu_1", "status": "done", "label": "Query SQL"})
+    assert fake_readonly.queries == [f"{query} LIMIT 501"]
+    table = stream[3][1]["table"]
+    assert table["rows"] == [{"status": "Kliring", "jumlah": 40}, {"status": "Submit", "jumlah": 9}]
+    assert table["total_row"] == {"status": "Total", "jumlah": 49}
+
+
+async def test_a_refused_query_never_reaches_the_database(
+    api: httpx2.AsyncClient, fake_claude: FakeClaude, fake_readonly: FakeReadOnlyDB
+) -> None:
+    fake_claude.call_tool("run_sql", {"query": "DELETE FROM invoices"})
+    fake_claude.answer("Saya hanya bisa membaca data.")
+    conversation_id = await new_conversation(api)
+
+    body = {"message": "Hapus semua invoice"}
+    stream = events(await api.post(f"{URL}/{conversation_id}/chat", json=body, headers=ADMIN))
+
+    assert stream[2][1]["status"] == "error"
+    result = fake_claude.body(1)["messages"][-1]["content"][0]
+    assert result["is_error"] is True
+    assert result["content"].startswith("Query ditolak")
+    assert fake_readonly.queries == []
+
+
+async def test_a_user_cannot_call_run_sql_by_its_name(
+    api: httpx2.AsyncClient, fake_claude: FakeClaude, fake_readonly: FakeReadOnlyDB
+) -> None:
+    fake_claude.call_tool("run_sql", {"query": "SELECT no_invoice FROM invoices"})
+    fake_claude.answer("Saya tidak punya akses SQL.")
+    conversation_id = await new_conversation(api)
+
+    stream = events(await api.post(f"{URL}/{conversation_id}/chat", json={"message": "SQL"}))
+
+    assert "tool_start" not in [name for name, _ in stream]
+    result = fake_claude.body(1)["messages"][-1]["content"][0]
+    assert result == {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": "Tool run_sql tidak ada",
+        "is_error": True,
+    }
+    assert fake_readonly.queries == []

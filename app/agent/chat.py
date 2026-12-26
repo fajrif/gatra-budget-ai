@@ -26,11 +26,12 @@ from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.prompts import SYSTEM_PROMPT
-from app.agent.tools import TOOL_PARAMS, TOOLS
+from app.agent.tools import toolset_for
 from app.agent.tools.registry import ToolContext, run_tool
 from app.clients.backend import BackendClient
 from app.core.config import Effort
 from app.core.security import CurrentUser
+from app.db.readonly import ReadOnlyDB
 from app.models import Conversation, Message
 from app.repositories import conversations, messages
 
@@ -105,6 +106,7 @@ async def run_turn(
     session: AsyncSession,
     client: anthropic.AsyncAnthropic,
     backend: BackendClient,
+    readonly: ReadOnlyDB | None,
     turn: Turn,
 ) -> AsyncGenerator[ServerSentEvent]:
     assistant_id = uuid.uuid4()
@@ -118,7 +120,8 @@ async def run_turn(
     )
 
     reply = Reply()
-    ctx = ToolContext(backend, turn.user)
+    ctx = ToolContext(backend, turn.user, readonly)
+    toolset = toolset_for(turn.user, sql_available=readonly is not None)
     fallback = turn.model in FALLBACK_MODELS
     try:
         history = await messages.api_history(session, turn.conversation_id)
@@ -128,7 +131,7 @@ async def run_turn(
                 model=turn.model,
                 max_tokens=MAX_TOKENS,
                 system=SYSTEM_PROMPT,
-                tools=TOOL_PARAMS,
+                tools=toolset.params,
                 messages=[*history, *reply.steps()],
                 thinking=THINKING,
                 output_config={"effort": turn.effort},  # a change resets the history cache
@@ -154,7 +157,7 @@ async def run_turn(
             for call in response.content:
                 if call.type != "tool_use":
                     continue
-                tool = TOOLS.get(call.name)
+                tool = toolset.tools.get(call.name)
                 chip = None
                 if tool is not None and tool.label:  # show_table has none: its table shows
                     chip = {

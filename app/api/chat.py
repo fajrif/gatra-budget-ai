@@ -15,6 +15,7 @@ from app.clients.backend import BackendDep
 from app.core.config import SettingsDep
 from app.core.security import UserDep
 from app.db.engine import SessionDep
+from app.db.readonly import ReadOnlyDBDep
 from app.llm.client import AnthropicDep
 from app.models import Message
 from app.repositories import conversations, messages
@@ -65,9 +66,10 @@ async def chat(
     session: SessionDep,
     client: AnthropicDep,
     backend: BackendDep,
+    readonly: ReadOnlyDBDep,
 ) -> AsyncIterable[ServerSentEvent]:
     # aclosing: when this stream is closed early (the user pressed stop), run_turn is closed
     # right away too, so its cleanup runs now and not whenever it is garbage collected.
-    async with aclosing(run_turn(session, client, backend, turn)) as events:
+    async with aclosing(run_turn(session, client, backend, readonly, turn)) as events:
         async for event in events:
             yield event
