@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Conversation, Message
 from tests.auth import USER_ID
+from tests.fake_backend import FakeBackend
 from tests.fake_claude import FakeClaude
 
 URL = "/ai/v1/conversations"
@@ -161,3 +162,69 @@ async def test_an_unknown_effort_is_rejected(api: httpx2.AsyncClient) -> None:
 
     assert response.status_code == 422
     assert response.json()["errors"][0]["loc"] == ["body", "effort"]
+
+
+PROJECT = {
+    "id": "7f1c0c1e-0000-4000-8000-000000000001",
+    "no_sp2k": "SP2K/DEMO/2026/004",
+    "judul_pekerjaan": "Jasa EOS Sumut Jan-Jun 2026",
+    "client": {"name": "ICON+"},
+    "nilai_pekerjaan": 997500000,
+    "tanggal_mulai": "2026-01-01",
+    "tanggal_selesai": "2026-06-30",
+    "contract_status": "ongoing",
+    "days_remaining": 40,
+    "created_by": "admin@example.com",
+}
+
+
+async def test_a_tool_call_runs_and_its_result_goes_back_to_claude(
+    api: httpx2.AsyncClient, fake_claude: FakeClaude, fake_backend: FakeBackend
+) -> None:
+    fake_backend.reply("/api/projects", {"projects": [PROJECT], "pagination": {}})
+    fake_claude.call_tool("list_projects", {"contract_status": "ongoing"})
+    fake_claude.answer("Ada 1 proyek yang sedang berjalan.")
+    conversation_id = await new_conversation(api)
+
+    body = {"message": "Proyek apa yang sedang berjalan?"}
+    stream = events(await api.post(f"{URL}/{conversation_id}/chat", json=body))
+
+    names = [name for name, _ in stream]
+    assert names == ["meta", "tool_start", "tool_end", "text_delta", "usage", "done"]
+    assert stream[2][1] == {"id": "toolu_1", "status": "done", "label": "Data proyek"}
+    # The backend was called with the user's own token and the model's filter.
+    sent = fake_backend.requests[0]
+    assert sent.headers["Authorization"] == api.headers["Authorization"]
+    assert sent.url.params["contract_status"] == "ongoing"
+    # The second request ends with the tool call and its result, totals computed by us.
+    *_, call, result = fake_claude.body(1)["messages"]
+    assert call["content"][-1]["type"] == "tool_use"
+    output = json.loads(result["content"][0]["content"])
+    assert (output["count"], output["total_nilai_pekerjaan"]) == (1, 997500000)
+    assert "created_by" not in output["projects"][0]
+
+    # The user sees one answer (tool chip, then text); the tool round is stored hidden...
+    shown = (await api.get(f"{URL}/{conversation_id}/messages")).json()["messages"]
+    assert [part["type"] for part in shown[-1]["parts"]] == ["tool", "text"]
+    assert len(shown) == 2
+    # ...and replayed unchanged in the next turn.
+    fake_claude.answer("Sama-sama")
+    await api.post(f"{URL}/{conversation_id}/chat", json={"message": "Terima kasih"})
+    roles = [m["role"] for m in fake_claude.body()["messages"]]
+    assert roles == ["user", "assistant", "user", "assistant", "user"]
+
+
+async def test_an_invalid_tool_input_goes_back_as_an_error(
+    api: httpx2.AsyncClient, fake_claude: FakeClaude, fake_backend: FakeBackend
+) -> None:
+    fake_claude.call_tool("list_projects", {"contract_status": "berjalan"})
+    fake_claude.answer("Saya coba dengan filter yang benar.")
+    conversation_id = await new_conversation(api)
+
+    stream = events(await api.post(f"{URL}/{conversation_id}/chat", json={"message": "Proyek?"}))
+
+    assert stream[2][1]["status"] == "error"
+    assert fake_backend.requests == []  # the tool never ran
+    result = fake_claude.body(1)["messages"][-1]["content"][0]
+    assert result["is_error"] is True
+    assert "contract_status" in result["content"]

@@ -10,7 +10,9 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from app.agent.chat import Turn, run_turn, title_from
 from app.api.conversations import OwnedConversationDep
+from app.clients.backend import BackendDep
 from app.core.config import SettingsDep
+from app.core.security import UserDep
 from app.db.engine import SessionDep
 from app.llm.client import AnthropicDep
 from app.models import Message
@@ -23,6 +25,7 @@ router = APIRouter(prefix="/conversations", tags=["chat"])
 
 async def start_turn(
     conversation: OwnedConversationDep,
+    user: UserDep,
     body: ChatRequest,
     session: SessionDep,
     settings: SettingsDep,
@@ -52,15 +55,18 @@ async def start_turn(
     conversation.last_message_at = datetime.now(UTC)
     await session.commit()  # the lock and the message in one transaction
     effort = body.effort or settings.llm_effort
-    return Turn(conversation.id, user_message, settings.llm_model, effort)
+    return Turn(conversation.id, user_message, settings.llm_model, effort, user)
 
 
 @router.post("/{conversation_id}/chat", response_class=EventSourceResponse)
 async def chat(
-    turn: Annotated[Turn, Depends(start_turn)], session: SessionDep, client: AnthropicDep
+    turn: Annotated[Turn, Depends(start_turn)],
+    session: SessionDep,
+    client: AnthropicDep,
+    backend: BackendDep,
 ) -> AsyncIterable[ServerSentEvent]:
     # aclosing: when this stream is closed early (the user pressed stop), run_turn is closed
     # right away too, so its cleanup runs now and not whenever it is garbage collected.
-    async with aclosing(run_turn(session, client, turn)) as events:
+    async with aclosing(run_turn(session, client, backend, turn)) as events:
         async for event in events:
             yield event

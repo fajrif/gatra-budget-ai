@@ -22,6 +22,16 @@ class FakeClaude:
 
     def answer(self, *chunks: str, stop_reason: str = "end_turn") -> None:
         """Queue a streamed answer: a (hidden) thinking block, then text in these chunks."""
+        deltas = [{"type": "text_delta", "text": c} for c in chunks]
+        self._queue({"type": "text", "text": ""}, deltas, stop_reason)
+
+    def call_tool(self, name: str, tool_input: dict[str, Any], tool_id: str = "toolu_1") -> None:
+        """Queue a streamed tool call: a (hidden) thinking block, then one tool_use block."""
+        block = {"type": "tool_use", "id": tool_id, "name": name, "input": {}}
+        deltas = [{"type": "input_json_delta", "partial_json": json.dumps(tool_input)}]
+        self._queue(block, deltas, "tool_use")
+
+    def _queue(self, block: dict[str, Any], deltas: list[dict[str, Any]], stop_reason: str) -> None:
         message = {
             "id": "msg_test",
             "type": "message",
@@ -42,19 +52,8 @@ class FakeClaude:
                 "delta": {"type": "signature_delta", "signature": "sig-1"},
             },
             {"type": "content_block_stop", "index": 0},
-            {
-                "type": "content_block_start",
-                "index": 1,
-                "content_block": {"type": "text", "text": ""},
-            },
-            *(
-                {
-                    "type": "content_block_delta",
-                    "index": 1,
-                    "delta": {"type": "text_delta", "text": c},
-                }
-                for c in chunks
-            ),
+            {"type": "content_block_start", "index": 1, "content_block": block},
+            *({"type": "content_block_delta", "index": 1, "delta": d} for d in deltas),
             {"type": "content_block_stop", "index": 1},
             {
                 "type": "message_delta",

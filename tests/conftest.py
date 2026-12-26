@@ -13,11 +13,13 @@ from pydantic import SecretStr
 from sqlalchemy import make_url, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from app.clients.backend import BackendClient, get_backend_client
 from app.core.config import Settings, get_settings
 from app.db.engine import create_engine, create_session_factory
 from app.llm.client import get_anthropic
 from app.models import Base
 from tests.auth import SECRET, bearer, make_token
+from tests.fake_backend import FakeBackend
 from tests.fake_claude import FakeClaude
 
 # Tests must not depend on the developer's .env. Environment variables beat .env,
@@ -87,7 +89,10 @@ async def db_session(db_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
 
 @pytest.fixture
 async def api(
-    test_database_url: str, db_engine: AsyncEngine, fake_claude: FakeClaude
+    test_database_url: str,
+    db_engine: AsyncEngine,
+    fake_claude: FakeClaude,
+    fake_backend: FakeBackend,
 ) -> AsyncIterator[httpx2.AsyncClient]:
     """... (docstring as before) ... Claude is fake_claude: a test queues its answers there."""
     from app.main import app
@@ -96,10 +101,15 @@ async def api(
         async with fake_claude.client() as client:
             yield client
 
+    async def fake_backend_client() -> AsyncIterator[BackendClient]:
+        async with fake_backend.client() as http:
+            yield BackendClient(http)
+
     app.dependency_overrides[get_settings] = lambda: Settings(
         jwt_secret=SecretStr(SECRET), ai_database_url=SecretStr(test_database_url)
     )
     app.dependency_overrides[get_anthropic] = fake_anthropic
+    app.dependency_overrides[get_backend_client] = fake_backend_client
     # ... LifespanManager and AsyncClient unchanged ...
     async with LifespanManager(app) as manager:
         async with httpx2.AsyncClient(
@@ -114,3 +124,8 @@ async def api(
 @pytest.fixture
 def fake_claude() -> FakeClaude:
     return FakeClaude()
+
+
+@pytest.fixture
+def fake_backend() -> FakeBackend:
+    return FakeBackend()

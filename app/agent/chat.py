@@ -1,4 +1,5 @@
-"""One chat turn, without tools yet: stream Claude's answer as SSE events and store it.
+"""One chat turn: the tool loop. Stream Claude's answer as SSE events, run the tools it
+calls, send their results back, until it answers without a tool call. Then store it all.
 
 The history sent to Claude only grows (append-only): every message goes back exactly as it was
 sent or received, thinking blocks included. Claude Haiku 5.5 ties each thinking block to the
@@ -8,25 +9,35 @@ conversation before it, so editing an earlier message would invalidate the block
 import logging
 import uuid
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, cast
 
 import anthropic
 import anyio
 from anthropic import omit
-from anthropic.types.beta import BetaMessage, BetaThinkingConfigParam
+from anthropic.types.beta import (
+    BetaMessage,
+    BetaMessageParam,
+    BetaThinkingConfigParam,
+    BetaToolResultBlockParam,
+)
 from fastapi.sse import ServerSentEvent
 from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.prompts import SYSTEM_PROMPT
+from app.agent.tools import TOOL_PARAMS, TOOLS
+from app.agent.tools.registry import ToolContext, run_tool
+from app.clients.backend import BackendClient
 from app.core.config import Effort
+from app.core.security import CurrentUser
 from app.models import Conversation, Message
 from app.repositories import conversations, messages
 
 logger = logging.getLogger(__name__)
 
 MAX_TOKENS = 16_000  # the hidden thinking counts toward it too
+MAX_ROUNDS = 15  # model requests per user message
 THINKING_BETA = "thinking-binding-controls-2026-08-01"  # thinking.block_binding
 FALLBACK_BETA = "server-side-fallback-2026-07-01"  # fallbacks="default"
 # Models that accept server-side fallback (docs: Server-side fallback, Availability).
@@ -42,6 +53,8 @@ RETRYABLE = {"overloaded_error", "rate_limit_error", "api_error"}
 BUSY = "Layanan AI sedang sibuk atau tidak terjangkau. Coba kirim lagi sebentar lagi."
 REJECTED = "Layanan AI menolak permintaan ini. Hubungi admin bila terus terjadi."
 REFUSED = "Asisten tidak dapat menjawab permintaan ini."
+GARBLED = "Jawaban AI tidak terbaca dengan benar. Coba kirim lagi."
+TOO_MANY_STEPS = "Pertanyaan ini butuh terlalu banyak langkah. Coba persempit pertanyaannya."
 
 
 @dataclass(frozen=True)
@@ -50,6 +63,36 @@ class Turn:
     user_message: Message
     model: str
     effort: Effort
+    user: CurrentUser  # tools call the backend with this user's token
+
+
+@dataclass
+class Reply:
+    """What a turn has produced so far. It is stored even when the turn ends early."""
+
+    parts: list[dict[str, Any]] = field(default_factory=list)  # what the user sees
+    # Finished tool rounds: the response that called tools, and the results sent back.
+    rounds: list[tuple[BetaMessage, list[BetaToolResultBlockParam]]] = field(default_factory=list)
+    text: str = ""  # text of the current round only
+    final: BetaMessage | None = None  # the response that ended the turn without a tool call
+    notice: dict[str, Any] | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    def add_text(self, delta: str) -> None:
+        self.text += delta
+        if self.parts and self.parts[-1]["type"] == "text":
+            self.parts[-1]["text"] += delta
+        else:  # the first text, or text after a tool chip
+            self.parts.append({"type": "text", "text": delta})
+
+    def steps(self) -> list[BetaMessageParam]:
+        """The finished rounds as API messages, to send after the stored history."""
+        params: list[dict[str, Any]] = []
+        for response, results in self.rounds:
+            params.append({"role": "assistant", "content": _content(response)})
+            params.append({"role": "user", "content": results})
+        return cast(list[BetaMessageParam], params)  # same shape as messages.api_history
 
 
 def title_from(text: str) -> str:
@@ -59,7 +102,10 @@ def title_from(text: str) -> str:
 
 
 async def run_turn(
-    session: AsyncSession, client: anthropic.AsyncAnthropic, turn: Turn
+    session: AsyncSession,
+    client: anthropic.AsyncAnthropic,
+    backend: BackendClient,
+    turn: Turn,
 ) -> AsyncGenerator[ServerSentEvent]:
     assistant_id = uuid.uuid4()
     yield ServerSentEvent(
@@ -71,50 +117,89 @@ async def run_turn(
         },
     )
 
-    text = ""  # the answer so far; kept when the turn ends early
-    final: BetaMessage | None = None
-    notice: dict[str, Any] | None = None
+    reply = Reply()
+    ctx = ToolContext(backend, turn.user)
     fallback = turn.model in FALLBACK_MODELS
     try:
-        async with client.beta.messages.stream(
-            model=turn.model,
-            max_tokens=MAX_TOKENS,
-            system=SYSTEM_PROMPT,
-            messages=await messages.api_history(session, turn.conversation_id),
-            thinking=THINKING,
-            output_config={"effort": turn.effort},  # a change resets the history cache
-            cache_control={"type": "ephemeral"},  # the growing history is read from cache
-            # If the model declines, the API retries on a fallback model (not on Haiku).
-            fallbacks="default" if fallback else omit,
-            betas=[THINKING_BETA, FALLBACK_BETA] if fallback else [THINKING_BETA],
-        ) as stream:
-            async for delta in stream.text_stream:
-                text += delta
-                yield ServerSentEvent(event="text_delta", data={"text": delta})
-            final = await stream.get_final_message()
+        history = await messages.api_history(session, turn.conversation_id)
+        for _ in range(MAX_ROUNDS):
+            reply.text = ""
+            async with client.beta.messages.stream(
+                model=turn.model,
+                max_tokens=MAX_TOKENS,
+                system=SYSTEM_PROMPT,
+                tools=TOOL_PARAMS,
+                messages=[*history, *reply.steps()],
+                thinking=THINKING,
+                output_config={"effort": turn.effort},  # a change resets the history cache
+                cache_control={"type": "ephemeral"},  # the growing history is read from cache
+                # If the model declines, the API retries on a fallback model (not on Haiku).
+                fallbacks="default" if fallback else omit,
+                betas=[THINKING_BETA, FALLBACK_BETA] if fallback else [THINKING_BETA],
+            ) as stream:
+                async for delta in stream.text_stream:
+                    reply.add_text(delta)
+                    yield ServerSentEvent(event="text_delta", data={"text": delta})
+                response = await stream.get_final_message()
+            reply.input_tokens += response.usage.input_tokens
+            reply.output_tokens += response.usage.output_tokens
 
-        if final.stop_reason == "refusal":
-            notice = {"message": REFUSED, "retryable": False}
-            yield ServerSentEvent(event="error", data=notice)
+            # Tools run only on "tool_use". On max_tokens or refusal a tool call may be cut off.
+            if response.stop_reason != "tool_use":
+                reply.final = response
+                break
+            results: list[BetaToolResultBlockParam] = []
+            for call in response.content:
+                if call.type != "tool_use":
+                    continue
+                tool = TOOLS.get(call.name)
+                part = {
+                    "type": "tool",
+                    "id": call.id,
+                    "name": call.name,
+                    "label": tool.label if tool else call.name,
+                    "status": "running",
+                }
+                reply.parts.append(part)
+                yield ServerSentEvent(
+                    event="tool_start", data={k: part[k] for k in ("id", "name", "label")}
+                )
+                result, part["status"] = await run_tool(tool, ctx, call)
+                results.append(result)
+                yield ServerSentEvent(
+                    event="tool_end", data={k: part[k] for k in ("id", "status", "label")}
+                )
+            reply.rounds.append((response, results))  # all results of a round in one message
+        else:  # no break: every round called a tool
+            reply.notice = {"message": TOO_MANY_STEPS, "retryable": False}
+
+        if reply.final is not None and reply.final.stop_reason == "refusal":
+            reply.notice = {"message": REFUSED, "retryable": False}
+        if reply.notice:
+            yield ServerSentEvent(event="error", data=reply.notice)
         else:
-            usage = {
-                "input_tokens": final.usage.input_tokens,
-                "output_tokens": final.usage.output_tokens,
-            }
+            usage = {"input_tokens": reply.input_tokens, "output_tokens": reply.output_tokens}
             yield ServerSentEvent(event="usage", data=usage)
-            yield ServerSentEvent(event="done", data={"stop_reason": final.stop_reason})
+            stop_reason = reply.final.stop_reason if reply.final else None
+            yield ServerSentEvent(event="done", data={"stop_reason": stop_reason})
     except anthropic.APIError as exc:
         logger.warning(
             "Claude request failed",
             extra={"conversation_id": str(turn.conversation_id), "error": type(exc).__name__},
         )
-        notice = _notice_for(exc)
-        yield ServerSentEvent(event="error", data=notice)
+        reply.notice = _notice_for(exc)
+        yield ServerSentEvent(event="error", data=reply.notice)
+    except ValueError:  # the SDK could not parse a streamed tool input at all
+        logger.exception(
+            "Unreadable response", extra={"conversation_id": str(turn.conversation_id)}
+        )
+        reply.notice = {"message": GARBLED, "retryable": True}
+        yield ServerSentEvent(event="error", data=reply.notice)
     finally:
         # Runs on every way out, also when the user presses stop: the request is then
         # cancelled, and the shield keeps that cancellation from stopping these writes.
         with anyio.CancelScope(shield=True):
-            await _save_answer(session, turn, assistant_id, text, final, notice)
+            await _save_turn(session, turn, assistant_id, reply)
 
 
 def _notice_for(exc: anthropic.APIError) -> dict[str, Any]:
@@ -126,35 +211,72 @@ def _notice_for(exc: anthropic.APIError) -> dict[str, Any]:
     return {"message": REJECTED, "retryable": False}
 
 
-async def _save_answer(
-    session: AsyncSession,
-    turn: Turn,
-    assistant_id: uuid.UUID,
-    text: str,
-    final: BetaMessage | None,
-    notice: dict[str, Any] | None,
-) -> None:
-    """Store the assistant message (also a partial one) and release the turn lock."""
-    if final is not None:
-        content = [block.to_dict() for block in final.content]  # exactly as received
-    else:  # stopped or failed mid-stream: keep the text the user already saw
-        content = [{"type": "text", "text": text}] if text else []
+def _content(response: BetaMessage) -> list[dict[str, Any]]:
+    return [block.to_dict() for block in response.content]  # exactly as received
 
-    parts: list[dict[str, Any]] = [{"type": "text", "text": text}] if text else []
-    if notice:
-        parts.append({"type": "notice", "tone": "error", "title": "Jawaban terhenti", **notice})
-    status = "error" if notice else "complete" if final else "stopped"
+
+async def _save_turn(
+    session: AsyncSession, turn: Turn, assistant_id: uuid.UUID, reply: Reply
+) -> None:
+    """Store the turn (also a partial one) and release the turn lock.
+
+    Each finished tool round becomes two hidden messages (display NULL): the response that
+    called the tools and the tool results. The last message carries what the user saw.
+    """
+    seq = await messages.next_seq(session, turn.conversation_id)
+    for response, results in reply.rounds:
+        session.add_all(
+            [
+                Message(
+                    conversation_id=turn.conversation_id,
+                    seq=seq,
+                    role="assistant",
+                    kind="assistant",
+                    api_content=_content(response),
+                    model=response.model,
+                    effort=turn.effort,
+                    stop_reason=response.stop_reason,
+                    usage=response.usage.to_dict(),
+                ),
+                Message(
+                    conversation_id=turn.conversation_id,
+                    seq=seq + 1,
+                    role="user",
+                    kind="tool_results",
+                    api_content=list(results),
+                ),
+            ]
+        )
+        seq += 2
+
+    final = reply.final
+    # A tool call without its result must never be replayed (the API rejects it). That is
+    # the case when the turn stopped mid-round: then only the text the user saw is kept.
+    if final is not None and not any(block.type == "tool_use" for block in final.content):
+        content = _content(final)
+    else:
+        content = [{"type": "text", "text": reply.text}] if reply.text else []
+
+    parts = [
+        {**part, "status": "error"} if part.get("status") == "running" else part
+        for part in reply.parts
+    ]
+    if reply.notice:
+        parts.append(
+            {"type": "notice", "tone": "error", "title": "Jawaban terhenti", **reply.notice}
+        )
+    status = "error" if reply.notice else "complete" if final else "stopped"
 
     session.add(
         Message(
             id=assistant_id,
             conversation_id=turn.conversation_id,
-            seq=await messages.next_seq(session, turn.conversation_id),
+            seq=seq,
             role="assistant",
             kind="assistant",
             api_content=content,
             display={"parts": parts, "status": status},
-            search_text=text,
+            search_text="\n".join(p["text"] for p in parts if p["type"] == "text"),
             model=final.model if final else turn.model,
             effort=turn.effort,
             stop_reason=final.stop_reason if final else None,
