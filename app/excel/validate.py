@@ -1,0 +1,347 @@
+"""Checks the rows of an import before anything is uploaded.
+
+Three steps, each reported per row and column the way the backend reports a failed import
+({row, field, message}, row as numbered in the source sheet):
+
+1. references: every name or No SP2K is matched to the system (references.py);
+2. local rules: the backend's own import rules, copied from handlers/*_import.go, on the same
+   fields and mostly in its words (clearer where its message is not, e.g. "wajib diisi" for a
+   zero nilai_pekerjaan). They show every problem of a row at once; the backend stops at the
+   first;
+3. the backend itself, with ?dry_run=true: the rows without a problem are imported inside a
+   transaction that is always rolled back. It has the last word, and says how many rows
+   would be created and updated.
+
+The values are the text normalize.py makes (YYYY-MM-DD, plain decimals, "2026-03, 2026-04");
+a rule skips a value it cannot read and leaves it to the backend.
+"""
+
+import re
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Literal
+
+from app.clients.backend import BackendClient, BackendError
+from app.excel.references import Candidate, Match, References, load_references
+from app.excel.templates import MAX_ROWS, Reference, Template
+
+type Values = dict[str, str | None]
+
+
+@dataclass(frozen=True)
+class Row:
+    number: int  # the row in the source sheet, as Excel numbers it; sent as the backend's "row"
+    values: Values  # by template key; None (or "") is an empty cell
+
+
+@dataclass(frozen=True)
+class RowError:
+    row: int
+    field: str
+    message: str
+
+
+@dataclass(frozen=True)
+class Lookup:
+    """A value of a reference column that the system does not have exactly as written."""
+
+    field: str
+    value: str
+    status: Literal["auto", "ask", "missing"]
+    name: str | None  # what an "auto" value was replaced with
+    candidates: tuple[Candidate, ...]
+    rows: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class DryRun:
+    created: int = 0
+    updated: int = 0
+    errors: tuple[RowError, ...] = ()
+
+
+@dataclass(frozen=True)
+class Validation:
+    rows: tuple[Row, ...]  # with names and codes as the system spells them
+    errors: tuple[RowError, ...]
+    lookups: tuple[Lookup, ...]
+    checked: int  # rows without a local problem, sent to the backend's dry run
+    created: int | None = None  # what importing those rows would do; None when it did not run
+    updated: int | None = None
+
+    @property
+    def ok(self) -> bool:
+        """Every row passed, the backend's dry run included."""
+        return not self.errors and self.created is not None
+
+
+NOT_FOUND: dict[Reference, str] = {
+    "project": "proyek dengan No SP2K '{}' tidak ditemukan",
+    "client": "klien '{}' tidak ditemukan",
+    "contract_type": "jenis kontrak '{}' tidak ditemukan",
+    "project_group": "group proyek '{}' tidak ditemukan",
+    "cost_type": "jenis biaya '{}' tidak ditemukan",
+    "operational_cost_type": "jenis beban operasional '{}' tidak ditemukan",
+    "deduction_type": "jenis potongan '{}' tidak ditemukan di master potongan",
+}
+
+MIN_EXPENSE = Decimal(100_000)  # transactions and operational expenses: more than this
+
+
+async def validate(
+    backend: BackendClient,
+    token: str,
+    template: Template,
+    rows: Sequence[Row],
+    errors: Iterable[RowError] = (),
+) -> Validation:
+    """Check rows for one import. `errors` are problems already found while reading the
+    cells (normalize.BadValue); they win over anything found later for the same cell."""
+    if len(rows) > MAX_ROWS:
+        raise ValueError(f"at most {MAX_ROWS} rows per import, got {len(rows)}")
+    wanted: set[Reference] = {f.reference for f in template.fields if f.reference}
+    references = await load_references(backend, token, wanted)
+    resolved, lookups, reference_errors = resolve_references(template, rows, references)
+    found = merge(
+        template, [*errors, *reference_errors, *check_rows(template, resolved, references)]
+    )
+
+    flagged = {error.row for error in found}
+    clean = [row for row in resolved if row.number not in flagged]
+    created = updated = None
+    if clean:
+        result = await dry_run(backend, token, template, clean)
+        if result.errors:
+            found = merge(template, [*found, *result.errors])
+        else:
+            created, updated = result.created, result.updated
+    return Validation(tuple(resolved), found, tuple(lookups), len(clean), created, updated)
+
+
+def resolve_references(
+    template: Template, rows: Iterable[Row], references: References
+) -> tuple[list[Row], list[Lookup], list[RowError]]:
+    """Put in the system's spelling of every name and code it has; report the rest."""
+    columns: list[tuple[str, Reference]] = [
+        (f.key, f.reference) for f in template.fields if f.reference
+    ]
+    matches: dict[tuple[str, str], Match] = {}
+    seen: dict[tuple[str, str], list[int]] = {}
+    resolved: list[Row] = []
+    errors: list[RowError] = []
+    for row in rows:
+        values = dict(row.values)
+        for key, reference in columns:
+            value = values.get(key)
+            if not value:
+                continue
+            if (key, value) not in matches:
+                matches[key, value] = references.match(reference, value)
+            match = matches[key, value]
+            seen.setdefault((key, value), []).append(row.number)
+            if match.name is not None:
+                values[key] = match.name
+            else:
+                message = NOT_FOUND[reference].format(value) + _suggest(match.candidates)
+                errors.append(RowError(row.number, key, message))
+        resolved.append(Row(row.number, values))
+
+    lookups = [
+        Lookup(key, value, match.status, match.name, match.candidates, tuple(seen[key, value]))
+        for (key, value), match in matches.items()
+        if match.status != "exact"
+    ]
+    return resolved, lookups, errors
+
+
+def _suggest(candidates: tuple[Candidate, ...]) -> str:
+    if not candidates:
+        return ""
+    names = [f"'{c.name}'" for c in candidates]
+    listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} atau {names[-1]}"
+    return f"; mungkin maksudnya {listed}"
+
+
+def check_rows(template: Template, rows: Iterable[Row], references: References) -> list[RowError]:
+    rules = RULES[template.kind]
+    unique = UNIQUE.get(template.kind)
+    first: dict[str, int] = {}
+    errors: list[RowError] = []
+    for row in rows:
+        values = row.values
+        for f in template.fields:
+            if f.required and not values.get(f.key):
+                errors.append(RowError(row.number, f.key, "wajib diisi"))
+        if unique and (value := values.get(unique[0])):
+            seen_at = first.setdefault(unique[1](value), row.number)
+            if seen_at != row.number:
+                message = f"duplikat dengan baris {seen_at} di file yang sama"
+                errors.append(RowError(row.number, unique[0], message))
+        errors.extend(RowError(row.number, f, m) for f, m in rules(values, references))
+    return errors
+
+
+def merge(template: Template, errors: Iterable[RowError]) -> tuple[RowError, ...]:
+    """One error per cell (the first one found), by row and then template column."""
+    order = {key: i for i, key in enumerate(template.keys)}
+    first: dict[tuple[int, str], RowError] = {}
+    for error in errors:
+        first.setdefault((error.row, error.field), error)
+    return tuple(
+        sorted(first.values(), key=lambda e: (e.row, order.get(e.field, len(order)), e.field))
+    )
+
+
+async def dry_run(
+    backend: BackendClient, token: str, template: Template, rows: Iterable[Row]
+) -> DryRun:
+    """POST the rows to the import endpoint with ?dry_run=true. A 422 comes back as errors;
+    any other failure raises BackendError."""
+    body = {
+        "rows": [
+            {"row": r.number, **{k: r.values.get(k) or "" for k in template.keys}} for r in rows
+        ]
+    }
+    try:
+        data = await backend.post(
+            f"/api{template.path}", token, json=body, params={"dry_run": "true"}
+        )
+    except BackendError as exc:
+        if exc.status_code == 422 and exc.errors:
+            return DryRun(errors=tuple(_row_error(e) for e in exc.errors))
+        raise
+    return DryRun(created=int(data["created"]), updated=int(data["updated"]))
+
+
+def _row_error(error: dict[str, object]) -> RowError:
+    row = error.get("row")
+    return RowError(
+        row if isinstance(row, int) else 0, str(error.get("field") or ""), str(error["message"])
+    )
+
+
+# The rules: (values, references) -> (field, message) for each problem.
+
+
+def _projects(values: Values, references: References) -> Iterator[tuple[str, str]]:
+    nilai = _amount(values.get("nilai_pekerjaan"))
+    if nilai is not None and nilai <= 0:
+        yield "nilai_pekerjaan", "harus lebih dari 0"
+    mulai = _date(values.get("tanggal_mulai"))
+    selesai = _date(values.get("tanggal_selesai"))
+    perjanjian = _date(values.get("tanggal_perjanjian"))
+    if mulai and selesai and selesai <= mulai:
+        yield "tanggal_selesai", "harus setelah tanggal_mulai"
+    if mulai and perjanjian and perjanjian > mulai:
+        yield "tanggal_perjanjian", "tidak boleh setelah tanggal_mulai"
+
+
+def _transactions(values: Values, references: References) -> Iterator[tuple[str, str]]:
+    jumlah = _amount(values.get("jumlah_realisasi"))
+    if jumlah is not None and jumlah <= MIN_EXPENSE:
+        yield "jumlah_realisasi", "harus lebih dari 100.000"
+
+
+def _cost_operations(values: Values, references: References) -> Iterator[tuple[str, str]]:
+    jumlah = _amount(values.get("jumlah"))
+    if jumlah is not None and jumlah <= MIN_EXPENSE:
+        yield "jumlah", "harus lebih dari 100.000"
+
+
+def _invoices(values: Values, references: References) -> Iterator[tuple[str, str]]:
+    nilai = _amount(values.get("nilai"))
+    if nilai is not None and nilai <= 0:
+        yield "nilai", "harus lebih dari 0"
+
+    months = _PERIOD_SPLIT.split(values.get("periode_tagihan") or "")
+    months = [m for m in months if m]
+    if values.get("metode_pembayaran") == "Kontrak" and len(months) > 1:
+        yield "periode_tagihan", "harus tepat 1 bulan untuk metode Kontrak"
+    project = references.entry("project", values.get("no_sp2k") or "")
+    if project and project.months:
+        start, end = project.months
+        if outside := [m for m in months if not start <= m <= end]:
+            listed = ", ".join(f"'{m}'" for m in outside)
+            yield "periode_tagihan", f"{listed} di luar masa kontrak proyek ({start} s/d {end})"
+
+    fee = _amount(values.get("manajemen_fee"))
+    if fee is not None and fee < 0:
+        yield "manajemen_fee", "tidak boleh negatif"
+    elif fee is not None and nilai is not None and fee > nilai:
+        yield "manajemen_fee", "tidak boleh melebihi nilai"
+
+    status = values.get("status")
+    if status == "Submit":
+        if values.get("tgl_bayar"):
+            yield "tgl_bayar", "harus kosong bila status Submit"
+        if values.get("nilai_penerimaan") or values.get("jenis_potongan"):
+            yield "nilai_penerimaan", "hanya diisi bila status Kliring"
+    elif status == "Kliring":
+        yield from _kliring(values, nilai)
+
+
+def _kliring(values: Values, nilai: Decimal | None) -> Iterator[tuple[str, str]]:
+    tagihan = _date(values.get("tgl_tagihan"))
+    bayar = _date(values.get("tgl_bayar"))
+    if not values.get("tgl_bayar"):
+        yield "tgl_bayar", "wajib diisi bila status Kliring"
+    elif tagihan and bayar and bayar <= tagihan:
+        yield "tgl_bayar", "harus setelah tgl_tagihan"
+
+    if nilai is None or nilai <= 0:
+        return
+    penerimaan = (
+        _amount(values.get("nilai_penerimaan")) if values.get("nilai_penerimaan") else nilai
+    )
+    if penerimaan is None:
+        return
+    gap = _sen(nilai) - _sen(penerimaan)  # the backend compares in sen
+    if penerimaan < 0:
+        yield "nilai_penerimaan", "tidak boleh negatif"
+    elif gap < 0:
+        yield "nilai_penerimaan", "tidak boleh melebihi nilai"
+    elif gap > 0 and not values.get("jenis_potongan"):
+        yield "jenis_potongan", "wajib diisi bila nilai_penerimaan lebih kecil dari nilai"
+    elif gap == 0 and values.get("jenis_potongan"):
+        yield "jenis_potongan", "hanya diisi bila nilai_penerimaan lebih kecil dari nilai"
+
+
+RULES = {
+    "projects": _projects,
+    "transactions": _transactions,
+    "cost_operations": _cost_operations,
+    "invoices": _invoices,
+}
+
+# The column that may appear once per file, and how the backend compares it: No SP2K ignoring
+# case (it is matched that way to update a project), No Invoice exactly.
+UNIQUE = {
+    "projects": ("no_sp2k", lambda value: value.strip().lower()),
+    "invoices": ("no_invoice", lambda value: value.strip()),
+}
+
+_PERIOD_SPLIT = re.compile(r"[,;\s]+")  # splitPeriods in invoice_import.go
+
+
+def _amount(text: str | None) -> Decimal | None:
+    if not text:
+        return None
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        return None
+    return value if value.is_finite() else None
+
+
+def _date(text: str | None) -> date | None:
+    try:
+        return date.fromisoformat(text or "")
+    except ValueError:
+        return None
+
+
+def _sen(value: Decimal) -> int:
+    """math.Round(v * 100) in Go: halves away from zero."""
+    return int((value * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))

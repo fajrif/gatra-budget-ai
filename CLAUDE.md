@@ -109,6 +109,8 @@ The four import templates are defined in three places. A change to one is a chan
 
 `tests/test_templates.py` compares them (keys, labels, required, notes, examples, rules) when the sibling repos are checked out next to this one, and is skipped otherwise. `app/excel/normalize.py` turns a source cell into the text the backend accepts (YYYY-MM-DD, plain decimals, `2026-03, 2026-04`, Submit/Kliring, Kontrak/SPR) and raises `BadValue` with a message for the user instead of guessing.
 
+`app/excel/references.py` matches a file's names and No SP2K to the master data: equal ignoring case, spacing and the kind of separator is applied; anything only similar (rapidfuzz) is suggested, never applied. `app/excel/validate.py` copies the backend's import rules from `handlers/*_import.go`, reported on the same fields and mostly in the backend's words (so a row shows all its problems at once, where the backend stops at the first), then sends the rows without a problem to `?dry_run=true`, which has the last word. A change to a Go import rule is a change to `validate.py` too.
+
 Output files are always `.xlsx` with the same layout as the downloadable template (sheet `Data` with the keys in row 1, `Petunjuk`, `Referensi`), so they can also be imported through the existing Import Excel dialog. Max 1000 rows per import; larger sources are split.
 
 The backend import endpoints accept `?dry_run=true`: rows are validated and written inside a transaction that is always rolled back, and the response reports `created`/`updated` with `dry_run: true`. Use it before offering an upload.
