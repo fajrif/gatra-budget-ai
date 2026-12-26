@@ -16,6 +16,7 @@ from pydantic import BaseModel, ValidationError
 from app.clients.backend import BackendClient, BackendError
 from app.core.security import CurrentUser
 from app.db.readonly import ReadOnlyDB
+from app.files.attached import AttachedFiles
 
 ToolStatus = Literal["done", "error", "forbidden"]
 
@@ -27,12 +28,13 @@ class ToolError(Exception):
 @dataclass
 class ToolContext:
     """What a handler may use during one turn: the backend (called with the user's own
-    token), the read-only database (admin SQL tool), the datasets fetched so far, and the
-    parts it adds to the answer."""
+    token), the read-only database (admin SQL tool), the conversation's files, the datasets
+    fetched so far, and the parts it adds to the answer."""
 
     backend: BackendClient
     user: CurrentUser
     readonly: ReadOnlyDB | None = None
+    files: AttachedFiles | None = None
     call_id: str = ""  # the tool call being run (set by run_tool)
     datasets: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     parts: list[dict[str, Any]] = field(default_factory=list)

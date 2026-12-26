@@ -1,0 +1,219 @@
+"""Describe a sheet for the model: where its header is, what each column holds, how many rows.
+
+Free-form files often start with a title ("REKAP INVOICE 2026"), sometimes have a header over
+two rows (a merged "Periode" over "Mulai" and "Selesai"), and end with a total row. The guess
+here is a starting point: the model can read the rows itself (read_rows) and name another
+header row. Row numbers and column letters are Excel's, as the user sees them.
+"""
+
+import math
+import re
+from collections import Counter
+from datetime import date, datetime, time, timedelta
+from typing import Any
+
+from app.excel.reader import Cell, Sheet
+
+HEADER_SCAN = 30  # the header is looked for in the first rows only
+WIDTH_SCAN = 200  # rows that tell how wide the table is
+MAX_COLUMNS = 60
+SAMPLES = 5
+SAMPLE_LENGTH = 60  # characters of a sample value
+TITLE_LINES = 5
+
+_MONTH = r"(jan|feb|mar|apr|mei|may|jun|jul|agu|agt|aug|sep|okt|oct|nov|des|dec)[a-z]*\.?"
+_DATE_TEXT = re.compile(
+    rf"^(\d{{4}}-\d{{1,2}}-\d{{1,2}}|\d{{1,2}}[/.-]\d{{1,2}}[/.-]\d{{2,4}}"
+    rf"|\d{{1,2}}[\s-]+{_MONTH}[\s-]+\d{{2,4}})$",
+    re.IGNORECASE,
+)
+_MONTH_TEXT = re.compile(rf"^(\d{{4}}-\d{{1,2}}|{_MONTH}[\s-]+\d{{2,4}})$", re.IGNORECASE)
+_NUMBER_TEXT = re.compile(r"^(rp\.?\s*)?[-(]?\d[\d.,\s]*\)?$", re.IGNORECASE)
+_TOTAL_TEXT = re.compile(r"^((grand|sub)\s*)?total\b|^jumlah\b", re.IGNORECASE)
+
+
+def column_letter(index: int) -> str:
+    """0 is A, 25 is Z, 26 is AA."""
+    letters = ""
+    index += 1
+    while index:
+        index, rest = divmod(index - 1, 26)
+        letters = chr(ord("A") + rest) + letters
+    return letters
+
+
+def cell_json(value: Cell, max_length: int) -> Any:
+    """A cell as JSON: dates as ISO text, long text cut off."""
+    match value:
+        case None | bool() | int():
+            return value
+        case float():
+            return value if math.isfinite(value) else str(value)
+        case datetime():
+            return value.isoformat(sep=" ", timespec="seconds" if value.second else "minutes")
+        case date():
+            return value.isoformat()
+        case time():
+            return value.isoformat(timespec="seconds" if value.second else "minutes")
+        case timedelta():
+            return str(value)
+        case str():
+            return value if len(value) <= max_length else value[: max_length - 1] + "…"
+
+
+def kind_of(value: Cell) -> str:
+    """What a value looks like: angka, tanggal, bulan, waktu, boolean or teks. Text that looks
+    like an amount or a date counts as one (a CSV has nothing but text)."""
+    match value:
+        case bool():
+            return "boolean"
+        case int() | float():
+            return "angka"
+        case date():  # datetime too
+            return "tanggal"
+        case time() | timedelta():
+            return "waktu"
+        case str() if _DATE_TEXT.match(value):
+            return "tanggal"
+        case str() if _MONTH_TEXT.match(value):
+            return "bulan"
+        case str() if _NUMBER_TEXT.match(value):
+            return "angka"
+        case _:
+            return "teks"
+
+
+def _is_label(value: Cell) -> bool:
+    return isinstance(value, str) and kind_of(value) in ("teks", "bulan")
+
+
+def _filled(row: list[Cell]) -> list[Cell]:
+    return [value for value in row if value is not None]
+
+
+def find_header(sheet: Sheet) -> int | None:
+    """The first row (0-based) of labels as wide as the table: at least two, mostly text,
+    covering most of the widest row. A title or a "Klien: ..." line above it is too narrow."""
+    width = max((len(_filled(row)) for row in sheet.rows[:WIDTH_SCAN]), default=0)
+    for index, row in enumerate(sheet.rows[:HEADER_SCAN]):
+        filled = _filled(row)
+        labels = sum(map(_is_label, filled))
+        if labels >= 2 and labels >= 0.6 * width and labels >= 0.8 * len(filled):
+            return index
+    return None
+
+
+def _merge_at(sheet: Sheet, row: int, col: int) -> tuple[int, int, int, int] | None:
+    for (top, left), (bottom, right) in sheet.merged:
+        if top <= row <= bottom and left <= col <= right:
+            return top, left, bottom, right
+    return None
+
+
+def _sub_header(sheet: Sheet, header: int) -> bool:
+    """Whether the row under the header is a second header row: only labels, each under a
+    header cell merged across columns (a "Periode" over "Mulai" and "Selesai") or under an
+    empty header cell."""
+    below = sheet.rows[header + 1] if header + 1 < len(sheet.rows) else []
+    filled = [(col, v) for col, v in enumerate(below) if v is not None]
+    if not filled or not all(_is_label(v) for _, v in filled):
+        return False
+    spans = False
+    for col, _ in filled:
+        merge = _merge_at(sheet, header, col)
+        if merge is not None and merge[3] > merge[1]:
+            spans = True
+        elif sheet.cell(header, col) is not None:
+            return False
+    return spans
+
+
+def column_names(sheet: Sheet, header: int, sub_header: bool) -> dict[int, str]:
+    """Each column's name. A cell merged across columns names all of them; with a second
+    header row the two are joined: "Periode / Mulai"."""
+    names: dict[int, str] = {}
+    rows = sheet.rows[header : header + (2 if sub_header else 1)]
+    merged = [right + 1 for (top, _), (bottom, right) in sheet.merged if top <= header <= bottom]
+    width = max([len(row) for row in rows] + merged)
+    for col in range(width):
+        top = sheet.cell(header, col)
+        merge = _merge_at(sheet, header, col)
+        if top is None and merge is not None:
+            top = sheet.cell(merge[0], merge[1])
+        below = sheet.cell(header + 1, col) if sub_header else None
+        parts = [str(cell_json(v, 200)) for v in (top, below) if v is not None]
+        if parts:
+            names[col] = " / ".join(dict.fromkeys(parts))  # a vertical merge: once
+    return names
+
+
+def _column_type(values: list[Cell]) -> str:
+    kinds = Counter(map(kind_of, values))
+    if not kinds:
+        return "kosong"
+    kind, count = kinds.most_common(1)[0]
+    if count >= 0.8 * len(values):
+        return kind
+    return "campuran: " + ", ".join(f"{k} {n}" for k, n in kinds.most_common())
+
+
+def is_total_row(row: list[Cell]) -> bool:
+    """A row whose first value reads "Total", "Grand total", "Subtotal" or "Jumlah"."""
+    filled = _filled(row)
+    return bool(filled) and isinstance(filled[0], str) and bool(_TOTAL_TEXT.match(filled[0]))
+
+
+def describe(sheet: Sheet, header_row: int | None = None) -> dict[str, Any]:
+    """The sheet as the model reads it. header_row (an Excel row number) overrides the guess."""
+    result: dict[str, Any] = {"sheet": sheet.name}
+    if sheet.hidden:
+        result["tersembunyi"] = True
+    if not sheet.rows:
+        return result | {"kosong": True}
+
+    header = header_row - 1 if header_row is not None else find_header(sheet)
+    sub_header = header is not None and _sub_header(sheet, header)
+    names = column_names(sheet, header, sub_header) if header is not None else {}
+    first_data = 0 if header is None else header + (2 if sub_header else 1)
+
+    if header is not None:
+        titles = [
+            " | ".join(str(cell_json(v, 120)) for v in _filled(row))
+            for row in sheet.rows[:header]
+            if _filled(row)
+        ]
+        if titles:
+            result["judul"] = titles[:TITLE_LINES]
+        result["baris_header"] = header + 1
+        if sub_header:
+            result["baris_header_kedua"] = header + 2
+
+    data = [(i, row) for i, row in enumerate(sheet.rows[first_data:], first_data) if _filled(row)]
+    totals = [i for i, row in data if is_total_row(row)]
+    values = [row for i, row in data if i not in totals]
+    result["baris_data"] = {"jumlah": len(data) - len(totals)}  # not counting total rows
+    if data:
+        result["baris_data"] |= {"dari": data[0][0] + 1, "sampai": data[-1][0] + 1}
+    if totals:
+        result["baris_total"] = [i + 1 for i in totals[:10]]
+
+    width = max([len(row) for _, row in data] + [max(names, default=-1) + 1])
+    columns = []
+    for col in range(width):
+        cells = [row[col] for row in values if col < len(row) and row[col] is not None]
+        if col not in names and not cells:
+            continue
+        samples = list(dict.fromkeys(cell_json(v, SAMPLE_LENGTH) for v in cells))[:SAMPLES]
+        columns.append(
+            {
+                "kolom": column_letter(col),
+                "nama": names.get(col),
+                "tipe": _column_type(cells),
+                "terisi": len(cells),
+                "contoh": samples,
+            }
+        )
+    result["kolom"] = columns[:MAX_COLUMNS]
+    if len(columns) > MAX_COLUMNS:
+        result["kolom_lain"] = len(columns) - MAX_COLUMNS
+    return result

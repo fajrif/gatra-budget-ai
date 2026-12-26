@@ -32,8 +32,10 @@ from app.clients.backend import BackendClient
 from app.core.config import Effort
 from app.core.security import CurrentUser
 from app.db.readonly import ReadOnlyDB
+from app.files.attached import AttachedFiles
+from app.files.storage import FileStore
 from app.models import Conversation, Message
-from app.repositories import conversations, messages
+from app.repositories import conversations, files, messages
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +113,7 @@ async def run_turn(
     client: anthropic.AsyncAnthropic,
     backend: BackendClient,
     readonly: ReadOnlyDB | None,
+    store: FileStore,
     turn: Turn,
 ) -> AsyncGenerator[ServerSentEvent]:
     assistant_id = uuid.uuid4()
@@ -124,7 +127,10 @@ async def run_turn(
     )
 
     reply = Reply()
-    ctx = ToolContext(backend, turn.user, readonly)
+    attached = await files.of_conversation(session, turn.user.user_id, turn.conversation_id)
+    ctx = ToolContext(
+        backend, turn.user, readonly, files=AttachedFiles(store, {f.id: f for f in attached})
+    )
     toolset = toolset_for(turn.user, sql_available=readonly is not None)
     fallback = turn.model in FALLBACK_MODELS
     try:

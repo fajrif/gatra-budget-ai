@@ -58,3 +58,16 @@ async def attach(
 async def paths_of_conversation(session: AsyncSession, conversation_id: uuid.UUID) -> list[str]:
     stmt = select(StoredFile.storage_path).where(StoredFile.conversation_id == conversation_id)
     return list(await session.scalars(stmt))
+
+
+async def of_conversation(
+    session: AsyncSession, user_id: uuid.UUID, conversation_id: uuid.UUID
+) -> list[StoredFile]:
+    """The files the user attached to the conversation that have not expired."""
+    stmt = select(StoredFile).where(
+        StoredFile.conversation_id == conversation_id,
+        StoredFile.user_id == user_id,
+        StoredFile.kind == "source",
+        StoredFile.expires_at > func.now(),
+    )
+    return list(await session.scalars(stmt))
