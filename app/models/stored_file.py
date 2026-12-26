@@ -27,6 +27,7 @@ class StoredFile(Base):
     content_type: Mapped[str] = mapped_column(String(127))
     size_bytes: Mapped[int] = mapped_column(BigInteger)
     sha256: Mapped[str] = mapped_column(String(64))
+    sheet_count: Mapped[int | None]  # None for csv, which has no sheets
     # Relative to AI_DATA_DIR.
     storage_path: Mapped[str] = mapped_column(String(500))
     created_at: Mapped[datetime] = created_at_column()

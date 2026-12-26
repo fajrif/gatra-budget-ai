@@ -16,11 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from app.clients.backend import BackendClient, get_backend_client
 from app.core.config import Settings, get_settings
 from app.db.engine import create_engine, create_session_factory
+from app.db.readonly import ReadOnlyDB, get_readonly_db
 from app.llm.client import get_anthropic
 from app.models import Base
 from tests.auth import SECRET, bearer, make_token
 from tests.fake_backend import FakeBackend
 from tests.fake_claude import FakeClaude
+from tests.fake_readonly import FakeReadOnlyDB
 
 # Tests must not depend on the developer's .env. Environment variables beat .env,
 # so these values win during pytest even when .env holds other ones.
@@ -93,6 +95,8 @@ async def api(
     db_engine: AsyncEngine,
     fake_claude: FakeClaude,
     fake_backend: FakeBackend,
+    fake_readonly: FakeReadOnlyDB,
+    data_dir: Path,
 ) -> AsyncIterator[httpx2.AsyncClient]:
     """... (docstring as before) ... Claude is fake_claude: a test queues its answers there."""
     from app.main import app
@@ -105,11 +109,17 @@ async def api(
         async with fake_backend.client() as http:
             yield BackendClient(http)
 
+    async def fake_readonly_db() -> AsyncIterator[ReadOnlyDB | None]:
+        yield fake_readonly
+
     app.dependency_overrides[get_settings] = lambda: Settings(
-        jwt_secret=SecretStr(SECRET), ai_database_url=SecretStr(test_database_url)
+        jwt_secret=SecretStr(SECRET),
+        ai_database_url=SecretStr(test_database_url),
+        ai_data_dir=data_dir,
     )
     app.dependency_overrides[get_anthropic] = fake_anthropic
     app.dependency_overrides[get_backend_client] = fake_backend_client
+    app.dependency_overrides[get_readonly_db] = fake_readonly_db
     # ... LifespanManager and AsyncClient unchanged ...
     async with LifespanManager(app) as manager:
         async with httpx2.AsyncClient(
@@ -129,3 +139,14 @@ def fake_claude() -> FakeClaude:
 @pytest.fixture
 def fake_backend() -> FakeBackend:
     return FakeBackend()
+
+
+@pytest.fixture
+def fake_readonly() -> FakeReadOnlyDB:
+    return FakeReadOnlyDB()
+
+
+@pytest.fixture
+def data_dir(tmp_path: Path) -> Path:
+    """AI_DATA_DIR of the api fixture: uploaded files land here."""
+    return tmp_path / "data"

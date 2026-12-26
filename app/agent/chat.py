@@ -8,7 +8,7 @@ conversation before it, so editing an earlier message would invalidate the block
 
 import logging
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -26,11 +26,12 @@ from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.prompts import SYSTEM_PROMPT
-from app.agent.tools import TOOL_PARAMS, TOOLS
+from app.agent.tools import toolset_for
 from app.agent.tools.registry import ToolContext, run_tool
 from app.clients.backend import BackendClient
 from app.core.config import Effort
 from app.core.security import CurrentUser
+from app.db.readonly import ReadOnlyDB
 from app.models import Conversation, Message
 from app.repositories import conversations, messages
 
@@ -95,9 +96,13 @@ class Reply:
         return cast(list[BetaMessageParam], params)  # same shape as messages.api_history
 
 
-def title_from(text: str) -> str:
-    """A conversation's title from its first message: the first line, at most 48 characters."""
-    line = text.strip().splitlines()[0]
+def title_from(text: str, filenames: Sequence[str] = ()) -> str:
+    """A conversation's title from its first message: "Konversi <file>" when a file is
+    attached (as the frontend mock names it), else the first line; at most 48 characters."""
+    if filenames:
+        line = f"Konversi {filenames[0].rsplit('.', 1)[0]}"
+    else:
+        line = text.strip().splitlines()[0]
     return line if len(line) <= 48 else line[:47].rstrip() + "…"
 
 
@@ -105,6 +110,7 @@ async def run_turn(
     session: AsyncSession,
     client: anthropic.AsyncAnthropic,
     backend: BackendClient,
+    readonly: ReadOnlyDB | None,
     turn: Turn,
 ) -> AsyncGenerator[ServerSentEvent]:
     assistant_id = uuid.uuid4()
@@ -118,7 +124,8 @@ async def run_turn(
     )
 
     reply = Reply()
-    ctx = ToolContext(backend, turn.user)
+    ctx = ToolContext(backend, turn.user, readonly)
+    toolset = toolset_for(turn.user, sql_available=readonly is not None)
     fallback = turn.model in FALLBACK_MODELS
     try:
         history = await messages.api_history(session, turn.conversation_id)
@@ -128,7 +135,7 @@ async def run_turn(
                 model=turn.model,
                 max_tokens=MAX_TOKENS,
                 system=SYSTEM_PROMPT,
-                tools=TOOL_PARAMS,
+                tools=toolset.params,
                 messages=[*history, *reply.steps()],
                 thinking=THINKING,
                 output_config={"effort": turn.effort},  # a change resets the history cache
@@ -154,7 +161,7 @@ async def run_turn(
             for call in response.content:
                 if call.type != "tool_use":
                     continue
-                tool = TOOLS.get(call.name)
+                tool = toolset.tools.get(call.name)
                 chip = None
                 if tool is not None and tool.label:  # show_table has none: its table shows
                     chip = {

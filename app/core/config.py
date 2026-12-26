@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     # Uploaded files.
     ai_data_dir: Path = Path("data")
     ai_max_upload_mb: int = Field(default=10, gt=0)
+    ai_file_ttl_days: int = Field(default=7, gt=0)  # then the file can no longer be used
 
     @field_validator("log_level", mode="before")
     @classmethod
