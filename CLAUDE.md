@@ -107,6 +107,8 @@ The four import templates are defined in three places. A change to one is a chan
 2. `gatra-budget-backend/handlers/*_import.go` (the `*ImportRow` structs and validators)
 3. `app/excel/templates.py` in this repo
 
+`tests/test_templates.py` compares them (keys, labels, required, notes, examples, rules) when the sibling repos are checked out next to this one, and is skipped otherwise. `app/excel/normalize.py` turns a source cell into the text the backend accepts (YYYY-MM-DD, plain decimals, `2026-03, 2026-04`, Submit/Kliring, Kontrak/SPR) and raises `BadValue` with a message for the user instead of guessing.
+
 Output files are always `.xlsx` with the same layout as the downloadable template (sheet `Data` with the keys in row 1, `Petunjuk`, `Referensi`), so they can also be imported through the existing Import Excel dialog. Max 1000 rows per import; larger sources are split.
 
 The backend import endpoints accept `?dry_run=true`: rows are validated and written inside a transaction that is always rolled back, and the response reports `created`/`updated` with `dry_run: true`. Use it before offering an upload.
