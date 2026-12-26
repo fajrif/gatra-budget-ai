@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.prompts import today_note
 from app.models import Conversation, Message
 from tests.auth import USER_ID
 from tests.fake_backend import FakeBackend
@@ -72,7 +73,7 @@ async def test_history_is_sent_back_unchanged(
                 {"type": "text", "text": "Jawaban pertama"},
             ],
         },
-        {"role": "user", "content": [{"type": "text", "text": "Pertanyaan 2"}]},
+        {"role": "user", "content": [today_note(), {"type": "text", "text": "Pertanyaan 2"}]},
     ]
 
 
@@ -228,3 +229,94 @@ async def test_an_invalid_tool_input_goes_back_as_an_error(
     result = fake_claude.body(1)["messages"][-1]["content"][0]
     assert result["is_error"] is True
     assert "contract_status" in result["content"]
+
+
+INVOICES = [
+    {
+        "id": "inv-1",
+        "no_invoice": "DEMO-SMU2-10",
+        "nama_invoice": "Tagihan Oktober 2026",
+        "project": {"judul_pekerjaan": "Jasa EOS Sumut Jul-Des 2026", "no_sp2k": "SP2K/005"},
+        "nilai": 190000000,
+        "status": "Submit",
+        "tgl_tagihan": "2026-11-05",
+        "nilai_penerimaan": None,
+        "metode_pembayaran": "Kontrak",
+        "periode_tagihan": ["2026-10"],
+        "manajemen_fee": 9500000,
+    },
+    {
+        "id": "inv-2",
+        "no_invoice": "DEMO-BTM1-04",
+        "nama_invoice": "Tagihan SPR Sep-Okt 2026",
+        "project": {"judul_pekerjaan": "Pengadaan TAD Batam Mar-Des 2026", "no_sp2k": "SP2K/006"},
+        "nilai": 300000000,
+        "status": "Submit",
+        "tgl_tagihan": "2026-11-10",
+        "nilai_penerimaan": None,
+        "metode_pembayaran": "SPR",
+        "periode_tagihan": ["2026-09", "2026-10"],
+        "manajemen_fee": 15000000,
+    },
+]
+
+
+async def test_show_table_sends_the_real_rows_and_totals(
+    api: httpx2.AsyncClient, fake_claude: FakeClaude, fake_backend: FakeBackend
+) -> None:
+    fake_backend.reply("/api/invoices", {"invoices": INVOICES, "pagination": {}})
+    fake_claude.call_tool("list_invoices", {"status": "Submit"}, tool_id="toolu_1")
+    columns = [
+        {"key": "no_invoice", "label": "No Invoice", "sub_key": "proyek"},
+        {"key": "nilai", "label": "Nilai", "type": "currency"},
+    ]
+    table_input = {
+        "dataset_id": "toolu_1",  # a dataset is named after the call that fetched it
+        "title": "Invoice belum dibayar",
+        "columns": columns,
+        "total_of": ["nilai"],
+    }
+    fake_claude.call_tool("show_table", table_input, tool_id="toolu_2")
+    fake_claude.answer("Dua invoice belum dibayar.")
+    conversation_id = await new_conversation(api)
+
+    body = {"message": "Invoice mana yang belum dibayar?"}
+    stream = events(await api.post(f"{URL}/{conversation_id}/chat", json=body))
+
+    # show_table has no chip; its table arrives as a "table" event.
+    names = [name for name, _ in stream]
+    assert names == ["meta", "tool_start", "tool_end", "table", "text_delta", "usage", "done"]
+    table = stream[3][1]["table"]
+    assert table["rows"][1] == {
+        "no_invoice": "DEMO-BTM1-04",
+        "proyek": "Pengadaan TAD Batam Mar-Des 2026",
+        "nilai": 300000000,
+    }
+    assert table["total_row"] == {"no_invoice": "Total", "proyek": None, "nilai": 490000000}
+    assert table["row_count"] == 2
+    # The model got totals, never the fee; the date came first in the user message.
+    first = fake_claude.body(0)["messages"][-1]["content"][0]["text"]
+    assert first.startswith("Tanggal hari ini: ")
+    output = json.loads(fake_claude.body(1)["messages"][-1]["content"][0]["content"])
+    assert output["total_belum_dibayar"] == 490000000
+    assert "manajemen_fee" not in output["invoices"][0]
+
+    shown = (await api.get(f"{URL}/{conversation_id}/messages")).json()["messages"]
+    assert [part["type"] for part in shown[-1]["parts"]] == ["tool", "table", "text"]
+
+
+async def test_show_table_needs_a_dataset_from_this_answer(
+    api: httpx2.AsyncClient, fake_claude: FakeClaude
+) -> None:
+    columns = [{"key": "no_invoice", "label": "No Invoice"}]
+    table_input = {"dataset_id": "toolu_lama", "title": "Invoice", "columns": columns}
+    fake_claude.call_tool("show_table", table_input)
+    fake_claude.answer("Saya ambil datanya dulu.")
+    conversation_id = await new_conversation(api)
+
+    stream = events(await api.post(f"{URL}/{conversation_id}/chat", json={"message": "Tabel"}))
+
+    assert "table" not in [name for name, _ in stream]
+    result = fake_claude.body(1)["messages"][-1]["content"][0]
+    assert result["is_error"] is True
+    assert "toolu_lama tidak ada" in result["content"]

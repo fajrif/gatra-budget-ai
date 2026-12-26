@@ -8,6 +8,8 @@ from app.agent.tools.registry import Tool, ToolContext
 
 MAX_ROWS = 50  # rows sent to the model; count and total still cover every project
 
+CONTRACT_STATUS = {"not_started": "Belum mulai", "ongoing": "Berjalan", "expired": "Berakhir"}
+
 
 class ListProjectsInput(BaseModel):
     contract_status: Literal["not_started", "ongoing", "expired"] | None = Field(
@@ -21,12 +23,13 @@ class ListProjectsInput(BaseModel):
 async def list_projects(ctx: ToolContext, args: ListProjectsInput) -> dict[str, Any]:
     params = {"all": "true", **args.model_dump()}
     data = await ctx.backend.get("/api/projects", ctx.user.token, params=params)
-    projects: list[dict[str, Any]] = data["projects"]
+    rows = [_row(p) for p in data["projects"]]
     return {
-        "count": len(projects),
-        "total_nilai_pekerjaan": sum(p["nilai_pekerjaan"] for p in projects),
-        "projects": [_row(p) for p in projects[:MAX_ROWS]],
-        "truncated": len(projects) > MAX_ROWS,
+        "dataset_id": ctx.save_dataset(rows),
+        "count": len(rows),
+        "total_nilai_pekerjaan": sum(row["nilai_pekerjaan"] for row in rows),
+        "projects": rows[:MAX_ROWS],
+        "truncated": len(rows) > MAX_ROWS,
     }
 
 
@@ -41,7 +44,7 @@ def _row(project: dict[str, Any]) -> dict[str, Any]:
         "nilai_pekerjaan": project["nilai_pekerjaan"],
         "tanggal_mulai": project["tanggal_mulai"],
         "tanggal_selesai": project["tanggal_selesai"],
-        "contract_status": project["contract_status"],
+        "status_kontrak": CONTRACT_STATUS.get(project["contract_status"]),
         "days_remaining": project["days_remaining"],
     }
 

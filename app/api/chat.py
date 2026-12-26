@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from app.agent.chat import Turn, run_turn, title_from
+from app.agent.prompts import today_note
 from app.api.conversations import OwnedConversationDep
 from app.clients.backend import BackendDep
 from app.core.config import SettingsDep
@@ -45,7 +46,7 @@ async def start_turn(
         seq=seq,
         role="user",
         kind="user",
-        api_content=[{"type": "text", "text": body.message}],
+        api_content=[today_note(), {"type": "text", "text": body.message}],
         display={"text": body.message, "files": []},
         search_text=body.message,
     )

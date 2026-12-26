@@ -83,7 +83,7 @@ class Reply:
         self.text += delta
         if self.parts and self.parts[-1]["type"] == "text":
             self.parts[-1]["text"] += delta
-        else:  # the first text, or text after a tool chip
+        else:  # the first text, or text after a chip or a table
             self.parts.append({"type": "text", "text": delta})
 
     def steps(self) -> list[BetaMessageParam]:
@@ -153,22 +153,31 @@ async def run_turn(
                 if call.type != "tool_use":
                     continue
                 tool = TOOLS.get(call.name)
-                part = {
-                    "type": "tool",
-                    "id": call.id,
-                    "name": call.name,
-                    "label": tool.label if tool else call.name,
-                    "status": "running",
-                }
-                reply.parts.append(part)
-                yield ServerSentEvent(
-                    event="tool_start", data={k: part[k] for k in ("id", "name", "label")}
-                )
-                result, part["status"] = await run_tool(tool, ctx, call)
+                chip = None
+                if tool is not None and tool.label:  # show_table has none: its table shows
+                    chip = {
+                        "type": "tool",
+                        "id": call.id,
+                        "name": call.name,
+                        "label": tool.label,
+                        "status": "running",
+                    }
+                    reply.parts.append(chip)
+                    yield ServerSentEvent(
+                        event="tool_start", data={k: chip[k] for k in ("id", "name", "label")}
+                    )
+                result, status = await run_tool(tool, ctx, call)
                 results.append(result)
-                yield ServerSentEvent(
-                    event="tool_end", data={k: part[k] for k in ("id", "status", "label")}
-                )
+                if chip:
+                    chip["status"] = status
+                    yield ServerSentEvent(
+                        event="tool_end", data={k: chip[k] for k in ("id", "status", "label")}
+                    )
+                # Parts a tool added (a table): the event is named after the part's type.
+                for part in ctx.take_parts():
+                    reply.parts.append(part)
+                    data = {k: v for k, v in part.items() if k != "type"}
+                    yield ServerSentEvent(event=part["type"], data=data)
             reply.rounds.append((response, results))  # all results of a round in one message
         else:  # no break: every round called a tool
             reply.notice = {"message": TOO_MANY_STEPS, "retryable": False}

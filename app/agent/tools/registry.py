@@ -7,7 +7,7 @@ computed here in Python, so the model never has to add numbers up itself.
 
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 from anthropic.types.beta import BetaToolParam, BetaToolResultBlockParam, BetaToolUseBlock
@@ -19,12 +19,32 @@ from app.core.security import CurrentUser
 ToolStatus = Literal["done", "error", "forbidden"]
 
 
-@dataclass(frozen=True)
+class ToolError(Exception):
+    """A tool cannot do what was asked; the message tells the model why."""
+
+
+@dataclass
 class ToolContext:
-    """What a handler may use: the backend, called with the user's own token."""
+    """What a handler may use during one turn: the backend (called with the user's own
+    token), the datasets fetched so far, and the parts it adds to the answer."""
 
     backend: BackendClient
     user: CurrentUser
+    call_id: str = ""  # the tool call being run (set by run_tool)
+    datasets: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    parts: list[dict[str, Any]] = field(default_factory=list)
+
+    def save_dataset(self, rows: list[dict[str, Any]]) -> str:
+        """Keep every row for show_table. Its id is the id of the tool call that fetched it:
+        the API never repeats those, so an id from an earlier turn never names new data."""
+        self.datasets[self.call_id] = rows
+        return self.call_id
+
+    def take_parts(self) -> list[dict[str, Any]]:
+        """The parts a tool added (e.g. a table), to send and store; the list is emptied."""
+        parts = self.parts.copy()
+        self.parts.clear()
+        return parts
 
 
 @dataclass(frozen=True)
@@ -33,7 +53,7 @@ class Tool[In: BaseModel]:
     description: str
     input_model: type[In]
     handler: Callable[[ToolContext, In], Awaitable[dict[str, Any]]]
-    label: str  # shown to the user while the tool runs, e.g. "Data proyek"
+    label: str | None  # shown to the user while the tool runs, e.g. "Data proyek";  None: no chip.
 
     def param(self) -> BetaToolParam:
         return {
@@ -52,6 +72,7 @@ async def run_tool(
     try again or explain, and the turn goes on."""
     if tool is None:
         return _error(call.id, f"Tool {call.name} tidak ada"), "error"
+    ctx.call_id = call.id
     try:
         args = tool.input_model.model_validate(call.input)
     except ValidationError as exc:
@@ -59,6 +80,8 @@ async def run_tool(
         return _error(call.id, f"Input tidak valid: {problems}"), "error"
     try:
         result = await tool.handler(ctx, args)
+    except ToolError as exc:
+        return _error(call.id, str(exc)), "error"
     except BackendError as exc:
         status: ToolStatus = "forbidden" if exc.status_code == 403 else "error"
         return _error(call.id, f"Backend menolak ({exc.status_code}): {exc.message}"), status
