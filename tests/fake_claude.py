@@ -15,6 +15,21 @@ def _sse(events: list[dict[str, Any]]) -> bytes:
     return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
 
 
+def _block(
+    index: int,
+    block: dict[str, Any],
+    deltas: list[dict[str, Any]],
+    before: list[tuple[dict[str, Any], list[dict[str, Any]]]],
+) -> list[dict[str, Any]]:
+    """The stream events of the blocks in `before`, then of `block`, from `index` on."""
+    events = []
+    for i, (b, d) in enumerate([*before, (block, deltas)], start=index):
+        events.append({"type": "content_block_start", "index": i, "content_block": b})
+        events.extend({"type": "content_block_delta", "index": i, "delta": x} for x in d)
+        events.append({"type": "content_block_stop", "index": i})
+    return events
+
+
 class FakeClaude:
     def __init__(self) -> None:
         self.responses: list[httpx2.Response] = []
@@ -25,13 +40,23 @@ class FakeClaude:
         deltas = [{"type": "text_delta", "text": c} for c in chunks]
         self._queue({"type": "text", "text": ""}, deltas, stop_reason)
 
-    def call_tool(self, name: str, tool_input: dict[str, Any], tool_id: str = "toolu_1") -> None:
-        """Queue a streamed tool call: a (hidden) thinking block, then one tool_use block."""
+    def call_tool(
+        self, name: str, tool_input: dict[str, Any], tool_id: str = "toolu_1", text: str = ""
+    ) -> None:
+        """Queue a streamed tool call: a (hidden) thinking block, the text written before the
+        call (if any), then one tool_use block."""
         block = {"type": "tool_use", "id": tool_id, "name": name, "input": {}}
         deltas = [{"type": "input_json_delta", "partial_json": json.dumps(tool_input)}]
-        self._queue(block, deltas, "tool_use")
+        before = [({"type": "text", "text": ""}, [{"type": "text_delta", "text": text}])]
+        self._queue(block, deltas, "tool_use", before if text else [])
 
-    def _queue(self, block: dict[str, Any], deltas: list[dict[str, Any]], stop_reason: str) -> None:
+    def _queue(
+        self,
+        block: dict[str, Any],
+        deltas: list[dict[str, Any]],
+        stop_reason: str,
+        before: list[tuple[dict[str, Any], list[dict[str, Any]]]] | None = None,
+    ) -> None:
         message = {
             "id": "msg_test",
             "type": "message",
@@ -52,9 +77,7 @@ class FakeClaude:
                 "delta": {"type": "signature_delta", "signature": "sig-1"},
             },
             {"type": "content_block_stop", "index": 0},
-            {"type": "content_block_start", "index": 1, "content_block": block},
-            *({"type": "content_block_delta", "index": 1, "delta": d} for d in deltas),
-            {"type": "content_block_stop", "index": 1},
+            *_block(1, block, deltas, before or []),
             {
                 "type": "message_delta",
                 "delta": {"stop_reason": stop_reason, "stop_sequence": None},

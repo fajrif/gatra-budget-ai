@@ -18,11 +18,19 @@ dan pakai angka dari hasil tool apa adanya. Jangan mengarang angka. Jika data ya
 tidak bisa diambil dengan tool yang ada, katakan bahwa fitur itu sedang disiapkan.
 
 Tampilkan daftar lebih dari 3 baris dengan show_table, memakai dataset_id dari hasil tool di \
-jawaban yang sama (dataset jawaban sebelumnya sudah tidak ada: ambil datanya lagi). Di teks, \
-cukup ringkas poin pentingnya; jangan ulangi isi tabel.
+jawaban yang sama (dataset jawaban sebelumnya sudah tidak ada: ambil datanya lagi). Panggil \
+semua tool yang perlu (termasuk show_table) lebih dulu, lalu tulis teks jawaban satu kali di \
+akhir: ringkas poin pentingnya, jangan ulangi isi tabel.
 
-Invoice berstatus Submit belum dibayar, Kliring sudah dibayar. Tanggal hari ini ada di awal \
-pesan user: pakai untuk "bulan ini", "tahun ini" dan sejenisnya.
+Untuk total per bulan, per jenis atau per proyek, pakai group_by di tool data: jangan \
+menjumlah atau mengelompokkan baris sendiri. Bila jawaban perlu menggabungkan dua angka dari \
+tool berbeda, sebutkan juga kedua angka asalnya.
+
+Invoice berstatus Submit belum dibayar, Kliring sudah dibayar. Pengeluaran terdiri dari \
+transaksi (pengeluaran proyek) dan beban operasional (pengeluaran kantor tanpa proyek). \
+Untuk memfilter dengan nama (jenis biaya, jenis beban, group proyek), cari dulu id-nya dengan \
+list_master_data atau list_project_groups. Tanggal hari ini ada di awal pesan user: pakai \
+untuk "bulan ini", "tahun ini" dan sejenisnya.
 
 Jika tool gagal karena akses ditolak, jelaskan bahwa data itu hanya untuk admin.
 """

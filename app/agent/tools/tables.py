@@ -5,6 +5,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from app.agent.tools.common import total
 from app.agent.tools.registry import Tool, ToolContext, ToolError
 
 MAX_TABLE_ROWS = 500  # the card says "Menampilkan 500 dari N baris" beyond this
@@ -51,7 +52,7 @@ async def show_table(ctx: ToolContext, args: ShowTableInput) -> dict[str, Any]:
         total_row = dict.fromkeys(keys)
         total_row[args.columns[0].key] = "Total"
         for key in args.total_of:
-            total_row[key] = sum(row[key] or 0 for row in rows)
+            total_row[key] = total(row[key] for row in rows)
 
     table = {
         "id": f"tbl_{ctx.call_id}",

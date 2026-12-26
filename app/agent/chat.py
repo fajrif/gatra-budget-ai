@@ -138,6 +138,8 @@ async def run_turn(
                 betas=[THINKING_BETA, FALLBACK_BETA] if fallback else [THINKING_BETA],
             ) as stream:
                 async for delta in stream.text_stream:
+                    if not reply.text and reply.parts and reply.parts[-1]["type"] == "text":
+                        delta = "\n\n" + delta  # this round's text right after the last one's
                     reply.add_text(delta)
                     yield ServerSentEvent(event="text_delta", data={"text": delta})
                 response = await stream.get_final_message()

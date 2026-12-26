@@ -320,3 +320,39 @@ async def test_show_table_needs_a_dataset_from_this_answer(
     result = fake_claude.body(1)["messages"][-1]["content"][0]
     assert result["is_error"] is True
     assert "toolu_lama tidak ada" in result["content"]
+
+
+async def test_text_of_two_rounds_is_kept_apart(
+    api: httpx2.AsyncClient, fake_claude: FakeClaude, fake_backend: FakeBackend
+) -> None:
+    fake_backend.reply("/api/projects", {"projects": [PROJECT], "pagination": {}})
+    fake_claude.call_tool("list_projects", {}, text="Saya cek dulu.")
+    fake_claude.answer("Ada 1 proyek.")
+    conversation_id = await new_conversation(api)
+
+    stream = events(await api.post(f"{URL}/{conversation_id}/chat", json={"message": "Proyek?"}))
+
+    deltas = [data["text"] for name, data in stream if name == "text_delta"]
+    assert deltas == ["Saya cek dulu.", "Ada 1 proyek."]  # a chip sits between them
+    shown = (await api.get(f"{URL}/{conversation_id}/messages")).json()["messages"][-1]
+    assert [p["type"] for p in shown["parts"]] == ["text", "tool", "text"]
+
+
+async def test_text_of_the_next_round_starts_a_new_paragraph(
+    api: httpx2.AsyncClient, fake_claude: FakeClaude
+) -> None:
+    # A failed show_table adds no part, so nothing sits between the two rounds' texts.
+    columns = [{"key": "no_invoice", "label": "No Invoice"}]
+    table_input = {"dataset_id": "toolu_lama", "title": "Invoice", "columns": columns}
+    fake_claude.call_tool("show_table", table_input, text="Ini tabelnya.")
+    fake_claude.answer("Datanya perlu diambil ulang.")
+    conversation_id = await new_conversation(api)
+
+    stream = events(await api.post(f"{URL}/{conversation_id}/chat", json={"message": "Tabel"}))
+
+    deltas = [data["text"] for name, data in stream if name == "text_delta"]
+    assert deltas == ["Ini tabelnya.", "\n\nDatanya perlu diambil ulang."]
+    shown = (await api.get(f"{URL}/{conversation_id}/messages")).json()["messages"][-1]
+    assert shown["parts"] == [
+        {"type": "text", "text": "Ini tabelnya.\n\nDatanya perlu diambil ulang."}
+    ]

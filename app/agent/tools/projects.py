@@ -1,12 +1,12 @@
 """list_projects: the projects (contract periods) with their contract status."""
 
+import uuid
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from app.agent.tools.common import MAX_ROWS, total
 from app.agent.tools.registry import Tool, ToolContext
-
-MAX_ROWS = 50  # rows sent to the model; count and total still cover every project
 
 CONTRACT_STATUS = {"not_started": "Belum mulai", "ongoing": "Berjalan", "expired": "Berakhir"}
 
@@ -18,16 +18,19 @@ class ListProjectsInput(BaseModel):
         "berakhir. Kosongkan untuk semua proyek.",
     )
     search: str | None = Field(default=None, description="Potongan No SP2K atau judul pekerjaan.")
+    project_group_id: uuid.UUID | None = Field(
+        default=None, description="id dari list_project_groups."
+    )
 
 
 async def list_projects(ctx: ToolContext, args: ListProjectsInput) -> dict[str, Any]:
-    params = {"all": "true", **args.model_dump()}
+    params = {"all": "true", **args.model_dump(mode="json")}
     data = await ctx.backend.get("/api/projects", ctx.user.token, params=params)
     rows = [_row(p) for p in data["projects"]]
     return {
         "dataset_id": ctx.save_dataset(rows),
         "count": len(rows),
-        "total_nilai_pekerjaan": sum(row["nilai_pekerjaan"] for row in rows),
+        "total_nilai_pekerjaan": total(row["nilai_pekerjaan"] for row in rows),
         "projects": rows[:MAX_ROWS],
         "truncated": len(rows) > MAX_ROWS,
     }

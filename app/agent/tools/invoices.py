@@ -1,14 +1,14 @@
 """list_invoices: invoices (billings) with their payment status, totals computed here."""
 
 import uuid
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from app.agent.tools.common import MAX_ROWS, Month, Year, group_rows, total
 from app.agent.tools.registry import Tool, ToolContext
 
-MAX_ROWS = 50  # rows sent to the model; counts, totals and the dataset cover every invoice
-Month = Annotated[str, Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$", description="Format YYYY-MM.")]
+AMOUNTS = ("nilai", "nilai_penerimaan")  # summed per group
 
 
 class ListInvoicesInput(BaseModel):
@@ -17,27 +17,53 @@ class ListInvoicesInput(BaseModel):
     )
     month: Month | None = Field(default=None, description="Bulan tanggal tagihan, YYYY-MM.")
     paid_month: Month | None = Field(default=None, description="Bulan tanggal bayar, YYYY-MM.")
-    periode_year: int | None = Field(
-        default=None, ge=2000, le=2100, description="Tahun periode tagihan (bulan pertamanya)."
+    periode: Month | None = Field(
+        default=None, description="Invoice yang menagih bulan ini (salah satu periode_tagihan)."
     )
+    periode_year: Year | None = Field(
+        default=None, description="Tahun periode tagihan (bulan pertamanya)."
+    )
+    metode_pembayaran: Literal["Kontrak", "SPR"] | None = None
     project_id: uuid.UUID | None = Field(default=None, description="id dari list_projects.")
-    project_group_id: uuid.UUID | None = None
+    project_group_id: uuid.UUID | None = Field(
+        default=None, description="id dari list_project_groups."
+    )
+    search: str | None = Field(default=None, description="Potongan nomor atau nama invoice.")
+    group_by: Literal["bulan_tagihan", "bulan_bayar", "proyek", "status"] | None = Field(
+        default=None,
+        description="Kelompokkan: hasil dan dataset-nya menjadi satu baris per kelompok "
+        "(jumlah_baris, total nilai dan nilai_penerimaan). bulan_bayar hanya untuk Kliring.",
+    )
 
 
 async def list_invoices(ctx: ToolContext, args: ListInvoicesInput) -> dict[str, Any]:
-    params = {"all": "true", **args.model_dump(mode="json")}
+    params = {"all": "true", **args.model_dump(mode="json", exclude={"group_by"})}
     data = await ctx.backend.get("/api/invoices", ctx.user.token, params=params)
     rows = [_row(invoice) for invoice in data["invoices"]]
-    paid = [row for row in rows if row["status"] == "Kliring"]
+    result = {
+        "count": len(rows),
+        "total_nilai": total(row["nilai"] for row in rows),
+        "total_belum_dibayar": total(row["nilai"] for row in rows if row["status"] == "Submit"),
+        "total_penerimaan": total(r["nilai_penerimaan"] for r in rows if r["status"] == "Kliring"),
+    }
+    if args.group_by:
+        groups = group_rows(_with_months(rows, args.group_by), args.group_by, *AMOUNTS)
+        return {"dataset_id": ctx.save_dataset(groups), **result, "groups": groups}
     return {
         "dataset_id": ctx.save_dataset(rows),
-        "count": len(rows),
-        "total_nilai": sum(row["nilai"] for row in rows),
-        "total_belum_dibayar": sum(row["nilai"] for row in rows if row["status"] == "Submit"),
-        "total_penerimaan": sum(row["nilai_penerimaan"] or 0 for row in paid),
+        **result,
         "invoices": rows[:MAX_ROWS],
         "truncated": len(rows) > MAX_ROWS,
     }
+
+
+def _with_months(rows: list[dict[str, Any]], by: str) -> list[dict[str, Any]]:
+    """The month to group by, cut from the date (only unpaid ones lack a payment month)."""
+    if by == "bulan_tagihan":
+        return [{**row, by: row["tgl_tagihan"][:7]} for row in rows]
+    if by == "bulan_bayar":
+        return [{**row, by: row["tgl_bayar"][:7]} for row in rows if row["tgl_bayar"]]
+    return rows
 
 
 def _row(invoice: dict[str, Any]) -> dict[str, Any]:
