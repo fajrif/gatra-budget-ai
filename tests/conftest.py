@@ -96,6 +96,7 @@ async def api(
     fake_claude: FakeClaude,
     fake_backend: FakeBackend,
     fake_readonly: FakeReadOnlyDB,
+    data_dir: Path,
 ) -> AsyncIterator[httpx2.AsyncClient]:
     """... (docstring as before) ... Claude is fake_claude: a test queues its answers there."""
     from app.main import app
@@ -112,7 +113,9 @@ async def api(
         yield fake_readonly
 
     app.dependency_overrides[get_settings] = lambda: Settings(
-        jwt_secret=SecretStr(SECRET), ai_database_url=SecretStr(test_database_url)
+        jwt_secret=SecretStr(SECRET),
+        ai_database_url=SecretStr(test_database_url),
+        ai_data_dir=data_dir,
     )
     app.dependency_overrides[get_anthropic] = fake_anthropic
     app.dependency_overrides[get_backend_client] = fake_backend_client
@@ -141,3 +144,9 @@ def fake_backend() -> FakeBackend:
 @pytest.fixture
 def fake_readonly() -> FakeReadOnlyDB:
     return FakeReadOnlyDB()
+
+
+@pytest.fixture
+def data_dir(tmp_path: Path) -> Path:
+    """AI_DATA_DIR of the api fixture: uploaded files land here."""
+    return tmp_path / "data"

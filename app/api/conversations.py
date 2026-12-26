@@ -1,14 +1,17 @@
 """The signed-in user's conversations: list (with search), create, rename, delete, messages."""
 
+import logging
 import uuid
 from typing import Annotated
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.core.security import UserDep
 from app.db.engine import SessionDep
+from app.files.storage import FileStoreDep
 from app.models import Conversation
-from app.repositories import conversations
+from app.repositories import conversations, files
 from app.schemas.conversation import (
     NEW_TITLE,
     ConversationList,
@@ -16,6 +19,8 @@ from app.schemas.conversation import (
     ConversationRename,
     MessagesOut,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
@@ -61,10 +66,19 @@ async def rename_conversation(
 
 
 @router.delete("/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_conversation(conversation: OwnedConversationDep, session: SessionDep) -> None:
-    # The database removes its messages, files rows and import jobs (ON DELETE CASCADE).
+async def delete_conversation(
+    conversation: OwnedConversationDep, session: SessionDep, store: FileStoreDep
+) -> None:
+    # The database removes its messages, files rows and import jobs (ON DELETE CASCADE);
+    # the files themselves go once that is committed.
+    paths = await files.paths_of_conversation(session, conversation.id)
     await session.delete(conversation)
     await session.commit()
+    for path in paths:
+        try:
+            await anyio.to_thread.run_sync(store.delete, path)
+        except OSError:
+            logger.warning("could not delete %s of a deleted conversation", path, exc_info=True)
 
 
 @router.get("/{conversation_id}/messages")

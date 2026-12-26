@@ -8,7 +8,7 @@ conversation before it, so editing an earlier message would invalidate the block
 
 import logging
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -96,9 +96,13 @@ class Reply:
         return cast(list[BetaMessageParam], params)  # same shape as messages.api_history
 
 
-def title_from(text: str) -> str:
-    """A conversation's title from its first message: the first line, at most 48 characters."""
-    line = text.strip().splitlines()[0]
+def title_from(text: str, filenames: Sequence[str] = ()) -> str:
+    """A conversation's title from its first message: "Konversi <file>" when a file is
+    attached (as the frontend mock names it), else the first line; at most 48 characters."""
+    if filenames:
+        line = f"Konversi {filenames[0].rsplit('.', 1)[0]}"
+    else:
+        line = text.strip().splitlines()[0]
     return line if len(line) <= 48 else line[:47].rstrip() + "…"
 
 
