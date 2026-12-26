@@ -109,6 +109,10 @@ class References:
             for entry in items:
                 index.setdefault(loose(entry.name), []).append(entry)
 
+    def entries(self, reference: Reference) -> tuple[Entry, ...]:
+        """Every entry of one list, in the order the backend gave them."""
+        return self._entries[reference]
+
     def entry(self, reference: Reference, name: str) -> Entry | None:
         """The entry the backend would find for this name."""
         return self._exact[reference].get(key(name))

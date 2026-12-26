@@ -18,7 +18,7 @@ a rule skips a value it cannot read and leaves it to the backend.
 
 import re
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Literal
@@ -71,6 +71,8 @@ class Validation:
     created: int | None = None  # what importing those rows would do; None when it did not run
     updated: int | None = None
     updated_keys: tuple[str, ...] = ()  # the No SP2K / No Invoice of the rows that update
+    # The master data the rows were matched to, for the Referensi sheet of the output file.
+    references: References | None = field(default=None, compare=False, repr=False)
 
     @property
     def ok(self) -> bool:
@@ -121,7 +123,16 @@ async def validate(
             created, updated = result.created, result.updated
             if updated:
                 keys = await existing_keys(backend, token, template, clean)
-    return Validation(tuple(resolved), found, tuple(lookups), len(clean), created, updated, keys)
+    return Validation(
+        tuple(resolved),
+        found,
+        tuple(lookups),
+        len(clean),
+        created,
+        updated,
+        keys,
+        references=references,
+    )
 
 
 def resolve_references(

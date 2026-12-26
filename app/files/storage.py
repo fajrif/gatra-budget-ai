@@ -2,6 +2,7 @@
 
 import os
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 
@@ -11,8 +12,13 @@ from app.core.config import SettingsDep
 
 
 class FileStore:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, ttl: timedelta = timedelta(days=7)) -> None:
         self.root = root.resolve()
+        self.ttl = ttl  # AI_FILE_TTL_DAYS: how long a stored file can be used
+
+    def expires_at(self) -> datetime:
+        """When a file stored (or written again) now stops being usable."""
+        return datetime.now(UTC) + self.ttl
 
     def path(self, relative: str) -> Path:
         path = (self.root / relative).resolve()
@@ -36,8 +42,13 @@ def upload_path(user_id: uuid.UUID, file_id: uuid.UUID, extension: str) -> str:
     return f"uploads/{user_id}/{file_id}.{extension}"
 
 
+def output_path(user_id: uuid.UUID, file_id: uuid.UUID) -> str:
+    """A file the service wrote (an import template), always .xlsx."""
+    return f"outputs/{user_id}/{file_id}.xlsx"
+
+
 def get_file_store(settings: SettingsDep) -> FileStore:
-    return FileStore(settings.ai_data_dir)
+    return FileStore(settings.ai_data_dir, timedelta(days=settings.ai_file_ttl_days))
 
 
 FileStoreDep = Annotated[FileStore, Depends(get_file_store)]

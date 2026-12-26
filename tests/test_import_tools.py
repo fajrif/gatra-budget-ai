@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx2
 import pytest
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.worksheet.worksheet import Worksheet
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,9 +20,12 @@ from app.agent.tools.imports import rows_text, summary
 from app.agent.tools.registry import ToolContext, ToolError
 from app.clients.backend import BackendClient
 from app.core.security import CurrentUser
+from app.excel.templates import TEMPLATES
 from app.excel.validate import Lookup, RowError, Validation
+from app.excel.writer import PROBLEM_FILL
 from app.files.attached import AttachedFiles
 from app.files.storage import FileStore
+from app.imports.jobs import output_filename
 from app.models import Conversation, ImportJob, StoredFile
 from tests.auth import USER_ID, make_token
 from tests.fake_backend import FakeBackend
@@ -148,6 +151,23 @@ async def run(ctx: ToolContext, name: str, **tool_input: Any) -> dict[str, Any]:
     return await tool.handler(ctx, tool.input_model.model_validate(tool_input))
 
 
+def output_sheet(ctx: ToolContext, card: dict[str, Any]) -> Worksheet:
+    """The Data sheet of the card's download, as written to disk."""
+    assert ctx.files is not None
+    stored = ctx.files.store.path(f"outputs/{USER_ID}/{card['output_file']['id']}.xlsx")
+    return load_workbook(stored)["Data"]
+
+
+def marked(sheet: Worksheet) -> set[str]:
+    """The cells of the Data sheet shaded as having a problem."""
+    return {
+        cell.coordinate
+        for row in sheet.iter_rows(min_row=2)
+        for cell in row
+        if cell.fill.fill_type == "solid" and cell.fill.fgColor.rgb == PROBLEM_FILL.fgColor.rgb
+    }
+
+
 def sent_rows(fake_backend: FakeBackend) -> list[list[int]]:
     """The row numbers of each dry run posted to the invoice import."""
     return [
@@ -248,11 +268,32 @@ async def test_apply_mapping_stores_a_job_and_shows_its_card(
     assert card["dry_run"] == {"created": 2, "updated": 0, "updated_keys": []}
     assert card["total_amount"] == 541_500_000.5
 
+    # Its download: every row in the template's layout, the cells with a problem marked.
+    stored = await db_session.get_one(StoredFile, job.output_file_id)
+    assert (stored.kind, stored.user_id, stored.conversation_id) == (
+        "output",
+        USER_ID,
+        ctx.conversation_id,
+    )
+    assert card["output_file"] == {
+        "id": str(stored.id),
+        "kind": "output",
+        "filename": "Template-Import-Invoice-Rekap Tagihan.xlsx",
+        "size_bytes": stored.size_bytes,
+        "sheet_count": 4,  # with the sheet Masalah
+    }
+    data = output_sheet(ctx, card)
+    assert tuple(cell.value for cell in data[1]) == TEMPLATES["invoices"].keys
+    assert data.max_row == 5
+    assert data["A2"].value == "SP2K/DEMO/2026/001"  # as the system spells it
+    assert marked(data) == {"A4", "D4", "E4", "A5"}  # source rows 7 and 9
+
 
 async def test_patch_rows_applies_the_answers_and_checks_again(
     ctx: ToolContext, source: StoredFile, db_session: AsyncSession, fake_backend: FakeBackend
 ) -> None:
     job_id = (await run(ctx, "apply_mapping", file_id=source.id, **MAPPING))["job_id"]
+    first = ctx.parts[0]["job"]["output_file"]
     ctx.parts.clear()
     fake_backend.reply("/api/invoices/import", dry_run(3, updated=1))
 
@@ -282,6 +323,11 @@ async def test_patch_rows_applies_the_answers_and_checks_again(
     assert part["job"]["issues"] == []
     assert part["job"]["dry_run"]["updated_keys"] == ["INV/014"]
     assert len(part["job"]["applied_fixes"]) == 2
+    # The same file, written again: nothing left to mark.
+    assert part["job"]["output_file"]["id"] == first["id"]
+    data = output_sheet(ctx, part["job"])
+    assert marked(data) == set()
+    assert data["A4"].value == "SP2K/DEMO/2026/001"
 
     ctx.parts.clear()
     output = await run(ctx, "patch_rows", job_id=job_id, remove_rows=[9])
@@ -294,6 +340,8 @@ async def test_patch_rows_applies_the_answers_and_checks_again(
     assert [row["row"] for row in job.rows] == [4, 5, 7]
     assert job.rows[2]["values"]["tgl_tagihan"] == "2026-03-07"
     assert job.rows[2]["errors"] == {}  # the cell's read error is gone with its new value
+    assert output_sheet(ctx, ctx.parts[0]["job"]).max_row == 4
+    assert len((await db_session.scalars(select(StoredFile).filter_by(kind="output"))).all()) == 1
 
 
 async def test_a_patch_that_cannot_be_done_changes_nothing(
@@ -384,6 +432,36 @@ async def test_more_than_1000_rows_become_several_jobs(
     ]
     assert [part["show_mapping"] for part in ctx.parts] == [True, False]
     assert len((await db_session.scalars(select(ImportJob))).all()) == 2
+    files = [part["job"]["output_file"]["filename"] for part in ctx.parts]
+    assert files == [
+        "Template-Import-Proyek-Rekap Tagihan-bagian-1.xlsx",
+        "Template-Import-Proyek-Rekap Tagihan-bagian-2.xlsx",
+    ]
+    assert output_sheet(ctx, ctx.parts[0]["job"]).max_row == 1001
+
+
+async def test_nothing_is_left_when_the_jobs_cannot_be_stored(
+    ctx: ToolContext, source: StoredFile, db_session: AsyncSession, tmp_path: Path, monkeypatch
+) -> None:
+    async def fail() -> None:
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(db_session, "commit", fail)
+    with pytest.raises(RuntimeError, match="database gone"):
+        await run(ctx, "apply_mapping", file_id=source.id, **MAPPING)
+    assert list(tmp_path.glob("outputs/**/*.xlsx")) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "part", "parts", "name"),
+    [
+        ("Rekap Tagihan 2026.xlsx", 1, 1, "Template-Import-Invoice-Rekap Tagihan 2026.xlsx"),
+        ("Template-Import-Invoice-ICON-2026.xlsx", 1, 1, "Template-Import-Invoice-ICON-2026.xlsx"),
+        ("data.csv", 2, 3, "Template-Import-Invoice-data-bagian-2.xlsx"),
+    ],
+)
+def test_output_filenames(source: str, part: int, parts: int, name: str) -> None:
+    assert output_filename(TEMPLATES["invoices"], source, part, parts) == name
 
 
 def test_many_unknown_values_are_summed_up_for_the_model() -> None:

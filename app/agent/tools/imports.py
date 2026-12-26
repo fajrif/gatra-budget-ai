@@ -7,7 +7,8 @@ a "Hasil Mapping" card (event import_proposal) and gives the model a summary: co
 values matched on their own, and the problems grouped, not one line per row.
 
 Neither tool writes business data: the rows go to the backend only as a dry run. Uploading is
-the user's own action, on the card.
+the user's own action, on the card; so is downloading the rows as a template file, which code
+writes after every check (jobs.py).
 """
 
 import uuid
@@ -22,6 +23,7 @@ from app.excel.mapping import Mapping, MappingError
 from app.excel.templates import TEMPLATES, ImportKind, Reference
 from app.excel.templates import Field as TemplateField
 from app.excel.validate import Validation
+from app.files.storage import FileStore
 from app.imports import jobs
 from app.models import ImportJob
 from app.repositories import import_jobs
@@ -30,8 +32,9 @@ MAX_GROUPS = 20  # problem groups in a summary
 MAX_LISTED = 10  # skipped rows, updated keys, auto-matched values in a summary
 MAX_UNKNOWN = 30  # values per column the system does not know, in a summary
 CARD = (
-    "Kartu Hasil Mapping sudah tampil di chat: daftar mapping, contoh baris, dan masalah per "
-    "baris. Jangan ulangi isinya; jelaskan intinya dan tanyakan yang perlu diputuskan user."
+    "Kartu Hasil Mapping sudah tampil di chat: daftar mapping, contoh baris, masalah per baris, "
+    "dan tombol Unduh Excel serta Upload ke Sistem. Jangan ulangi isinya; jelaskan intinya dan "
+    "tanyakan yang perlu diputuskan user."
 )
 
 _KIND_WORDS = {
@@ -82,10 +85,10 @@ def template_guide() -> str:
     return "\n".join(lines)
 
 
-def _scope(ctx: ToolContext) -> tuple[AsyncSession, uuid.UUID]:
-    if ctx.session is None or ctx.conversation_id is None:
+def _scope(ctx: ToolContext) -> tuple[AsyncSession, uuid.UUID, FileStore]:
+    if ctx.session is None or ctx.conversation_id is None or ctx.files is None:
         raise ToolError("Konversi ke template tidak tersedia di sini")
-    return ctx.session, ctx.conversation_id
+    return ctx.session, ctx.conversation_id, ctx.files.store
 
 
 def _show(ctx: ToolContext, job: ImportJob, show_mapping: bool) -> None:
@@ -183,14 +186,14 @@ class ApplyMappingInput(Mapping):
 
 
 async def apply_mapping(ctx: ToolContext, args: ApplyMappingInput) -> dict[str, Any]:
-    session, conversation_id = _scope(ctx)
+    session, conversation_id, store = _scope(ctx)
     stored, sheets = await open_file(ctx, args.file_id)
     sheet = find_sheet(sheets, args.sheet)
     mapping = Mapping.model_validate(args.model_dump(exclude={"file_id", "template"}))
     template = TEMPLATES[args.template]
     try:
         created = await jobs.create_jobs(
-            session, ctx.backend, ctx.user, conversation_id, stored, sheet, template, mapping
+            session, store, ctx.backend, ctx.user, conversation_id, stored, sheet, template, mapping
         )
     except MappingError as exc:
         raise ToolError(str(exc)) from None
@@ -257,7 +260,7 @@ class PatchRowsInput(BaseModel):
 
 
 async def patch_rows(ctx: ToolContext, args: PatchRowsInput) -> dict[str, Any]:
-    session, conversation_id = _scope(ctx)
+    session, conversation_id, store = _scope(ctx)
     job = await import_jobs.get_in_conversation(
         session, ctx.user.user_id, conversation_id, args.job_id
     )
@@ -268,6 +271,7 @@ async def patch_rows(ctx: ToolContext, args: PatchRowsInput) -> dict[str, Any]:
     try:
         validation, fixes = await jobs.patch_job(
             session,
+            store,
             ctx.backend,
             ctx.user,
             job,

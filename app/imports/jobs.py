@@ -9,19 +9,26 @@ The rows are stored as the mapping produced them, before names are matched to th
 corrected value is matched again like any other. A cell that could not be read keeps its
 problem (stored with the row) until it is corrected.
 
+Every check also writes the job's rows as an import template file (writer.py), the card's
+"Unduh Excel": one file per job, written again after each correction, every row in it with the
+cells that still have a problem marked.
+
 Stored JSON:
 - mapping: {"rule": Mapping, "source_filename", "part", "parts", "shown": [MappingShown]}
 - rows: [{"row", "values": {key: text | None}, "errors": {key: message}}]
 - validation: {"issues", "lookups", "checked", "created", "updated", "updated_keys",
-  "preview_rows", "total_amount", "skipped", "applied_fixes"}
+  "preview_rows", "total_amount", "skipped", "applied_fixes", "output_file": FileRef}
 """
 
+import hashlib
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
+from pathlib import PurePath
 from typing import Any, cast
 
+import anyio
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.backend import BackendClient
@@ -31,10 +38,14 @@ from app.excel.normalize import BadValue
 from app.excel.reader import Sheet
 from app.excel.templates import MAX_ROWS, TEMPLATES, ImportKind, Reference, Template
 from app.excel.validate import Row, RowError, Validation, duplicates, validate
+from app.excel.writer import XLSX_MIME, write_template
+from app.files.storage import FileStore, output_path
 from app.models import ImportJob, StoredFile
+from app.schemas.files import FileRef
 from app.schemas.import_job import AppliedFix, DryRunOut, ImportJobOut, MappingShown, TableColumn
 
 PREVIEW_ROWS = 5
+SOURCE_NAME = 200  # characters of the source file's name kept in the output's name
 MAX_ISSUES = 50  # listed on the card; issue_count gives the rest
 FROZEN = ("committing", "committed")  # an uploaded job is never changed again
 
@@ -107,6 +118,7 @@ class Replacement:
 
 async def create_jobs(
     session: AsyncSession,
+    store: FileStore,
     backend: BackendClient,
     user: CurrentUser,
     conversation_id: uuid.UUID,
@@ -156,13 +168,27 @@ async def create_jobs(
         validation, report = await _check(backend, user.token, template, job.rows)
         job.validation = report | {"skipped": [asdict(s) for s in skipped], "applied_fixes": []}
         created.append((job, validation))
-    session.add_all(job for job, _ in created)
-    await session.commit()
+    # Every part is checked: only now are files written and anything stored.
+    outputs: list[tuple[StoredFile, bool]] = []
+    try:
+        for job, validation in created:
+            outputs.append(await _write(store, session, job, template, validation))
+        session.add_all(stored for stored, _ in outputs)
+        await session.flush()  # the files first: a job refers to its file
+        for (job, _), (stored, _) in zip(created, outputs, strict=True):
+            _attach(job, stored)
+        session.add_all(job for job, _ in created)
+        await session.commit()
+    except BaseException:
+        for stored, _ in outputs:
+            store.delete(stored.storage_path)
+        raise
     return created
 
 
 async def patch_job(
     session: AsyncSession,
+    store: FileStore,
     backend: BackendClient,
     user: CurrentUser,
     job: ImportJob,
@@ -219,10 +245,20 @@ async def patch_job(
     validation, report = await _check(backend, user.token, template, rows)
     kept = job.validation
     applied = [*kept.get("applied_fixes", []), *(fix.model_dump() for fix in fixes)]
-    job.rows = rows
-    job.validation = report | {"skipped": kept.get("skipped", []), "applied_fixes": applied}
-    job.status = "validated"
-    await session.commit()
+    stored, new = await _write(store, session, job, template, validation)
+    try:
+        if new:
+            session.add(stored)
+            await session.flush()
+        job.rows = rows
+        job.validation = report | {"skipped": kept.get("skipped", []), "applied_fixes": applied}
+        job.status = "validated"
+        _attach(job, stored)
+        await session.commit()
+    except BaseException:
+        if new:
+            store.delete(stored.storage_path)
+        raise
     return validation, fixes
 
 
@@ -259,8 +295,67 @@ def job_out(job: ImportJob) -> ImportJobOut:
             "applied_fixes": report["applied_fixes"],
             "dry_run": dry_run,
             "total_amount": report["total_amount"],
+            "output_file": report.get("output_file"),
         }
     )
+
+
+def output_filename(template: Template, source_filename: str, part: int, parts: int) -> str:
+    """ "Template-Import-Invoice-Rekap Tagihan.xlsx"; a source already named after the
+    template keeps its name. A split source gets "-bagian-2" per part."""
+    prefix = PurePath(template.filename).stem
+    source = PurePath(source_filename).stem[:SOURCE_NAME]
+    name = source if source.casefold().startswith(prefix.casefold()) else f"{prefix}-{source}"
+    if parts > 1:
+        name += f"-bagian-{part}"
+    return f"{name}.xlsx"
+
+
+async def _write(
+    store: FileStore,
+    session: AsyncSession,
+    job: ImportJob,
+    template: Template,
+    validation: Validation,
+) -> tuple[StoredFile, bool]:
+    """Write the checked rows as the job's file, replacing the one it had; the file and
+    whether it is new (to be added to the session)."""
+    if validation.references is None:
+        raise ValueError("validate() returns the references it matched the rows to")
+    written = await anyio.to_thread.run_sync(
+        write_template, template, validation.rows, validation.errors, validation.references
+    )
+    data = written.data
+    stored = None
+    if job.output_file_id is not None:
+        stored = await session.get(StoredFile, job.output_file_id)
+    new = stored is None
+    if stored is None:
+        file_id = uuid.uuid4()
+        mapping = job.mapping
+        stored = StoredFile(
+            id=file_id,
+            user_id=job.user_id,
+            conversation_id=job.conversation_id,
+            kind="output",
+            filename=output_filename(
+                template, mapping["source_filename"], mapping["part"], mapping["parts"]
+            ),
+            content_type=XLSX_MIME,
+            sheet_count=written.sheet_count,
+            storage_path=output_path(job.user_id, file_id),
+        )
+    stored.sheet_count = written.sheet_count
+    stored.size_bytes = len(data)
+    stored.sha256 = hashlib.sha256(data).hexdigest()
+    stored.expires_at = store.expires_at()
+    await anyio.to_thread.run_sync(store.write, stored.storage_path, data)
+    return stored, new
+
+
+def _attach(job: ImportJob, stored: StoredFile) -> None:
+    job.output_file_id = stored.id
+    job.validation = job.validation | {"output_file": FileRef.of(stored).model_dump(mode="json")}
 
 
 def shown_mapping(template: Template, mapping: Mapping, mapped: Mapped) -> list[MappingShown]:

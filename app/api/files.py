@@ -7,7 +7,6 @@ after AI_FILE_TTL_DAYS; the retention task removes them later.
 import hashlib
 import logging
 import uuid
-from datetime import UTC, datetime, timedelta
 
 import anyio
 from fastapi import APIRouter, HTTPException, UploadFile, status
@@ -58,7 +57,7 @@ async def upload_file(
         sha256=hashlib.sha256(data).hexdigest(),
         sheet_count=upload.sheet_count,
         storage_path=upload_path(user.user_id, file_id, upload.extension),
-        expires_at=datetime.now(UTC) + timedelta(days=settings.ai_file_ttl_days),
+        expires_at=store.expires_at(),
     )
     await anyio.to_thread.run_sync(store.write, stored.storage_path, data)
     session.add(stored)

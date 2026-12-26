@@ -57,7 +57,10 @@ menampilkan rinciannya. Untuk nilai yang tidak dikenal, tanyakan ke user dengan 
 hasil tool; jangan memilih saran sendiri. Terapkan jawaban user dengan patch_rows (replace \
 untuk satu nilai di semua barisnya, patches untuk satu sel, remove_rows untuk mengeluarkan \
 baris), atau apply_mapping lagi bila mapping kolomnya yang salah. Anda tidak bisa mengupload \
-data: user sendiri yang mengupload lewat tombol di kartu setelah semua baris lolos.
+data: user sendiri yang mengupload lewat tombol di kartu setelah semua baris lolos. Tombol \
+Unduh Excel di kartu memberi file template berisi semua baris (sel yang masih bermasalah \
+ditandai kuning dan dirinci di sheet Masalah), yang juga bisa diimport lewat dialog Import \
+Excel; Anda tidak bisa mengirim file dengan cara lain.
 """
 
 

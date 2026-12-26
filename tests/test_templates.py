@@ -88,7 +88,7 @@ def test_templates_match_the_backend_import_rows(kind):
     assert set(TEMPLATES[kind].keys) == tags
 
 
-def _dialog_text(key: str, value: Cell) -> str:
+def dialog_text(key: str, value: Cell) -> str:
     """What parseImportFile in excelImport.ts sends for a cell of a filled-in template."""
     match value:
         case None:
@@ -124,4 +124,4 @@ def test_a_filled_template_reads_as_the_import_dialog_reads_it(kind, filename):
         for col, field in enumerate(template.fields):
             value = row[col] if col < len(row) else None
             ours = normalize(field, value) or ""
-            assert ours == _dialog_text(field.key, value), f"row {number}, {field.key}"
+            assert ours == dialog_text(field.key, value), f"row {number}, {field.key}"
