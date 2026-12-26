@@ -6,12 +6,14 @@ computed here in Python, so the model never has to add numbers up itself.
 """
 
 import json
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 from anthropic.types.beta import BetaToolParam, BetaToolResultBlockParam, BetaToolUseBlock
 from pydantic import BaseModel, ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.backend import BackendClient, BackendError
 from app.core.security import CurrentUser
@@ -28,13 +30,16 @@ class ToolError(Exception):
 @dataclass
 class ToolContext:
     """What a handler may use during one turn: the backend (called with the user's own
-    token), the read-only database (admin SQL tool), the conversation's files, the datasets
-    fetched so far, and the parts it adds to the answer."""
+    token), the read-only database (admin SQL tool), the conversation's files, the AI database
+    and the conversation (import jobs), the datasets fetched so far, and the parts it adds to
+    the answer."""
 
     backend: BackendClient
     user: CurrentUser
     readonly: ReadOnlyDB | None = None
     files: AttachedFiles | None = None
+    session: AsyncSession | None = None
+    conversation_id: uuid.UUID | None = None
     call_id: str = ""  # the tool call being run (set by run_tool)
     datasets: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     parts: list[dict[str, Any]] = field(default_factory=list)

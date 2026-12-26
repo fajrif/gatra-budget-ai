@@ -70,6 +70,7 @@ class Validation:
     checked: int  # rows without a local problem, sent to the backend's dry run
     created: int | None = None  # what importing those rows would do; None when it did not run
     updated: int | None = None
+    updated_keys: tuple[str, ...] = ()  # the No SP2K / No Invoice of the rows that update
 
     @property
     def ok(self) -> bool:
@@ -111,13 +112,16 @@ async def validate(
     flagged = {error.row for error in found}
     clean = [row for row in resolved if row.number not in flagged]
     created = updated = None
+    keys: tuple[str, ...] = ()
     if clean:
         result = await dry_run(backend, token, template, clean)
         if result.errors:
             found = merge(template, [*found, *result.errors])
         else:
             created, updated = result.created, result.updated
-    return Validation(tuple(resolved), found, tuple(lookups), len(clean), created, updated)
+            if updated:
+                keys = await existing_keys(backend, token, template, clean)
+    return Validation(tuple(resolved), found, tuple(lookups), len(clean), created, updated, keys)
 
 
 def resolve_references(
@@ -164,22 +168,32 @@ def _suggest(candidates: tuple[Candidate, ...]) -> str:
     return f"; mungkin maksudnya {listed}"
 
 
-def check_rows(template: Template, rows: Iterable[Row], references: References) -> list[RowError]:
+def check_rows(template: Template, rows: Sequence[Row], references: References) -> list[RowError]:
     rules = RULES[template.kind]
-    unique = UNIQUE.get(template.kind)
-    first: dict[str, int] = {}
-    errors: list[RowError] = []
+    errors = duplicates(template, rows)
     for row in rows:
         values = row.values
         for f in template.fields:
             if f.required and not values.get(f.key):
                 errors.append(RowError(row.number, f.key, "wajib diisi"))
-        if unique and (value := values.get(unique[0])):
-            seen_at = first.setdefault(unique[1](value), row.number)
+        errors.extend(RowError(row.number, f, m) for f, m in rules(values, references))
+    return errors
+
+
+def duplicates(template: Template, rows: Iterable[Row]) -> list[RowError]:
+    """Rows whose No SP2K (projects) or No Invoice (invoices) an earlier row already has."""
+    unique = UNIQUE.get(template.kind)
+    if unique is None:
+        return []
+    key, compared = unique
+    first: dict[str, int] = {}
+    errors: list[RowError] = []
+    for row in rows:
+        if value := row.values.get(key):
+            seen_at = first.setdefault(compared(value), row.number)
             if seen_at != row.number:
                 message = f"duplikat dengan baris {seen_at} di file yang sama"
-                errors.append(RowError(row.number, unique[0], message))
-        errors.extend(RowError(row.number, f, m) for f, m in rules(values, references))
+                errors.append(RowError(row.number, key, message))
     return errors
 
 
@@ -213,6 +227,29 @@ async def dry_run(
             return DryRun(errors=tuple(_row_error(e) for e in exc.errors))
         raise
     return DryRun(created=int(data["created"]), updated=int(data["updated"]))
+
+
+async def existing_keys(
+    backend: BackendClient, token: str, template: Template, rows: Iterable[Row]
+) -> tuple[str, ...]:
+    """The keys of the rows that would update a record already in the system: projects by No
+    SP2K (ignoring case, as the backend matches it), invoices by No Invoice (exactly). The dry
+    run only counts them; the user is shown which ones before an upload overwrites them."""
+    found: list[str] = []
+    if template.kind == "projects":
+        references = await load_references(backend, token, ["project"])
+        for row in rows:
+            entry = references.entry("project", row.values.get("no_sp2k") or "")
+            if entry is not None:
+                found.append(entry.name)
+    elif template.kind == "invoices":
+        data = await backend.get("/api/invoices", token, params={"all": "true"})
+        known = {invoice["no_invoice"] for invoice in data["invoices"]}
+        for row in rows:
+            number = (row.values.get("no_invoice") or "").strip()
+            if number in known:
+                found.append(number)
+    return tuple(dict.fromkeys(found))
 
 
 def _row_error(error: dict[str, object]) -> RowError:

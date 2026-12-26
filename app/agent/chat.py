@@ -129,7 +129,12 @@ async def run_turn(
     reply = Reply()
     attached = await files.of_conversation(session, turn.user.user_id, turn.conversation_id)
     ctx = ToolContext(
-        backend, turn.user, readonly, files=AttachedFiles(store, {f.id: f for f in attached})
+        backend,
+        turn.user,
+        readonly,
+        files=AttachedFiles(store, {f.id: f for f in attached}),
+        session=session,
+        conversation_id=turn.conversation_id,
     )
     toolset = toolset_for(turn.user, sql_available=readonly is not None)
     fallback = turn.model in FALLBACK_MODELS

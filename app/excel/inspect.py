@@ -42,6 +42,14 @@ def column_letter(index: int) -> str:
     return letters
 
 
+def column_index(letter: str) -> int:
+    """A is 0, Z is 25, AA is 26: the inverse of column_letter."""
+    index = 0
+    for char in letter:
+        index = index * 26 + ord(char) - ord("A") + 1
+    return index - 1
+
+
 def cell_json(value: Cell, max_length: int) -> Any:
     """A cell as JSON: dates as ISO text, long text cut off."""
     match value:
@@ -128,6 +136,11 @@ def _sub_header(sheet: Sheet, header: int) -> bool:
     return spans
 
 
+def first_data_row(sheet: Sheet, header: int) -> int:
+    """The first row (0-based) under the header: one further down when it has a second row."""
+    return header + (2 if _sub_header(sheet, header) else 1)
+
+
 def column_names(sheet: Sheet, header: int, sub_header: bool) -> dict[int, str]:
     """Each column's name. A cell merged across columns names all of them; with a second
     header row the two are joined: "Periode / Mulai"."""
@@ -174,7 +187,7 @@ def describe(sheet: Sheet, header_row: int | None = None) -> dict[str, Any]:
     header = header_row - 1 if header_row is not None else find_header(sheet)
     sub_header = header is not None and _sub_header(sheet, header)
     names = column_names(sheet, header, sub_header) if header is not None else {}
-    first_data = 0 if header is None else header + (2 if sub_header else 1)
+    first_data = 0 if header is None else first_data_row(sheet, header)
 
     if header is not None:
         titles = [

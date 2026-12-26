@@ -252,6 +252,8 @@ async def test_only_rows_without_a_problem_go_to_the_dry_run(
     fake_backend.reply(
         "/api/invoices/import", {"total": 1, "created": 0, "updated": 1, "dry_run": True}
     )
+    existing = [{"no_invoice": "INV-1"}, {"no_invoice": "inv-2"}]
+    fake_backend.reply("/api/invoices", {"invoices": existing})
     rows = [
         Row(5, INVOICE | {"no_sp2k": "sp2k-001"}),
         Row(6, INVOICE | {"no_invoice": "INV-2", "nilai": "0"}),
@@ -264,6 +266,8 @@ async def test_only_rows_without_a_problem_go_to_the_dry_run(
     # The cell's own error wins over "wajib diisi" for the same cell.
     assert result.errors == (RowError(6, "nilai", "harus lebih dari 0"), read_error)
     assert (result.checked, result.created, result.updated, result.ok) == (1, 0, 1, False)
+    # The dry run only counts updates; the No Invoice of each comes from the invoice list.
+    assert result.updated_keys == ("INV-1",)
     request = next(r for r in fake_backend.requests if r.url.path == "/api/invoices/import")
     assert request.url.params["dry_run"] == "true"
     assert request.headers["Authorization"] == "Bearer token-budi"

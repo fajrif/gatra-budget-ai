@@ -26,7 +26,7 @@ READ_BUDGET = 20_000  # characters of cells in one read_rows result
 FileId = Annotated[uuid.UUID, Field(description="file_id dari baris Lampiran di pesan user.")]
 
 
-async def _open(ctx: ToolContext, file_id: uuid.UUID) -> tuple[StoredFile, list[Sheet]]:
+async def open_file(ctx: ToolContext, file_id: uuid.UUID) -> tuple[StoredFile, list[Sheet]]:
     if ctx.files is None:
         raise ToolError("Tidak ada file di percakapan ini")
     try:
@@ -35,7 +35,7 @@ async def _open(ctx: ToolContext, file_id: uuid.UUID) -> tuple[StoredFile, list[
         raise ToolError(str(exc)) from None
 
 
-def _sheet(sheets: list[Sheet], name: str | None) -> Sheet:
+def find_sheet(sheets: list[Sheet], name: str | None) -> Sheet:
     if not sheets:
         raise ToolError("File ini tidak berisi sheet")
     if name is None:
@@ -63,18 +63,18 @@ class InspectFileInput(BaseModel):
 
 
 async def inspect_file(ctx: ToolContext, args: InspectFileInput) -> dict[str, Any]:
-    stored, sheets = await _open(ctx, args.file_id)
+    stored, sheets = await open_file(ctx, args.file_id)
     if args.header_row is not None:
         if args.sheet is None:
             raise ToolError("header_row hanya bisa dipakai bersama sheet")
-        sheet = _sheet(sheets, args.sheet)
+        sheet = find_sheet(sheets, args.sheet)
         if args.header_row > len(sheet.rows) or all(
             value is None for value in sheet.rows[args.header_row - 1]
         ):
             raise ToolError(f"Baris {args.header_row} di sheet {_quoted(sheet.name)} kosong")
         return {"nama": stored.filename, "sheets": [describe(sheet, args.header_row)]}
     if args.sheet is not None:
-        return {"nama": stored.filename, "sheets": [describe(_sheet(sheets, args.sheet))]}
+        return {"nama": stored.filename, "sheets": [describe(find_sheet(sheets, args.sheet))]}
     result: dict[str, Any] = {
         "nama": stored.filename,
         "sheets": [describe(sheet) for sheet in sheets[:MAX_SHEETS]],
@@ -106,8 +106,8 @@ class ReadRowsInput(BaseModel):
 
 
 async def read_rows(ctx: ToolContext, args: ReadRowsInput) -> dict[str, Any]:
-    _, sheets = await _open(ctx, args.file_id)
-    sheet = _sheet(sheets, args.sheet)
+    _, sheets = await open_file(ctx, args.file_id)
+    sheet = find_sheet(sheets, args.sheet)
     end = min(args.start - 1 + args.limit, len(sheet.rows))
     rows: list[dict[str, Any]] = []
     used = width = 0
