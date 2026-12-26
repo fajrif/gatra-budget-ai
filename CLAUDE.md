@@ -90,8 +90,8 @@ scripts/setup_ai_db.sql             one-time roles + database setup (superuser)
 
 ## Agent Rules
 
-- **Anthropic only**, through the official `anthropic` Python SDK (`AsyncAnthropic`). Model from env (`LLM_MODEL`, default `claude-opus-5-5`). Check current docs (Context7 or the claude-api skill) before using an SDK feature you have not used here yet.
-- Manual streaming tool loop (`client.beta.messages.stream`), adaptive thinking (Opus 5.5 rejects disabled thinking), effort via `output_config.effort` from env, server-side refusal fallback (`betas=["server-side-fallback-2026-07-01"]`, `fallbacks="default"`), top-level `cache_control` for prompt caching. Forced `tool_choice` returns 400 on Opus 5.5: use `auto` and the prompt.
+- **Anthropic only**, through the official `anthropic` Python SDK (`AsyncAnthropic`). Model from env (`LLM_MODEL`, default `default claude-haiku-5-5; claude-sonnet-5-6 if a task proves too hard, no code change`). Check current docs (Context7 or the claude-api skill) before using an SDK feature you have not used here yet.
+- Manual streaming tool loop (`client.beta.messages.stream`), adaptive thinking with `block_binding` `drop_block`, effort via `output_config.effort` (chosen per message in the chat body, `low|medium|high|xhigh|max`, default env `LLM_EFFORT=low`, stored in `messages.effort`), top-level `cache_control` for prompt caching. Server-side refusal fallback (`fallbacks="default"`, beta `server-side-fallback-2026-07-01`) only for models in `FALLBACK_MODELS` (Opus/Sonnet 5.5+); Haiku 5.5 has none, so a refusal ends the turn. Use `tool_choice` `auto` and steer from the prompt (forced choice returns 400 on Opus/Sonnet 5.5).
 - Keep the system prompt and tool list stable and deterministic so the cache holds. Put the current date in the user message, not the system prompt.
 - History is append-only: store each response's full `content` (thinking blocks included) and replay it unchanged. Never edit or drop earlier blocks.
 - Check `stop_reason` (`refusal`, `max_tokens`, `pause_turn`) before running tools. Cap rounds per user message (15).

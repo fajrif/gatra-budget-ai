@@ -1,0 +1,93 @@
+"""What a tool is, and how one call of it is run.
+
+A tool is a Pydantic input model (its JSON schema is what the model sees), an async handler
+and a short label for the chip in the chat. Handlers return plain JSON data: totals are
+computed here in Python, so the model never has to add numbers up itself.
+"""
+
+import json
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal, cast
+
+from anthropic.types.beta import BetaToolParam, BetaToolResultBlockParam, BetaToolUseBlock
+from pydantic import BaseModel, ValidationError
+
+from app.clients.backend import BackendClient, BackendError
+from app.core.security import CurrentUser
+
+ToolStatus = Literal["done", "error", "forbidden"]
+
+
+class ToolError(Exception):
+    """A tool cannot do what was asked; the message tells the model why."""
+
+
+@dataclass
+class ToolContext:
+    """What a handler may use during one turn: the backend (called with the user's own
+    token), the datasets fetched so far, and the parts it adds to the answer."""
+
+    backend: BackendClient
+    user: CurrentUser
+    call_id: str = ""  # the tool call being run (set by run_tool)
+    datasets: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    parts: list[dict[str, Any]] = field(default_factory=list)
+
+    def save_dataset(self, rows: list[dict[str, Any]]) -> str:
+        """Keep every row for show_table. Its id is the id of the tool call that fetched it:
+        the API never repeats those, so an id from an earlier turn never names new data."""
+        self.datasets[self.call_id] = rows
+        return self.call_id
+
+    def take_parts(self) -> list[dict[str, Any]]:
+        """The parts a tool added (e.g. a table), to send and store; the list is emptied."""
+        parts = self.parts.copy()
+        self.parts.clear()
+        return parts
+
+
+@dataclass(frozen=True)
+class Tool[In: BaseModel]:
+    name: str
+    description: str
+    input_model: type[In]
+    handler: Callable[[ToolContext, In], Awaitable[dict[str, Any]]]
+    label: str | None  # shown to the user while the tool runs, e.g. "Data proyek";  None: no chip.
+
+    def param(self) -> BetaToolParam:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "input_schema": cast(Any, self.input_model.model_json_schema()),
+            # The input streams as it is written and the API does not check it: run_tool does.
+            "eager_input_streaming": True,
+        }
+
+
+async def run_tool(
+    tool: Tool[Any] | None, ctx: ToolContext, call: BetaToolUseBlock
+) -> tuple[BetaToolResultBlockParam, ToolStatus]:
+    """Answer one tool call. A failure becomes an is_error result: the model reads it and can
+    try again or explain, and the turn goes on."""
+    if tool is None:
+        return _error(call.id, f"Tool {call.name} tidak ada"), "error"
+    ctx.call_id = call.id
+    try:
+        args = tool.input_model.model_validate(call.input)
+    except ValidationError as exc:
+        problems = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())
+        return _error(call.id, f"Input tidak valid: {problems}"), "error"
+    try:
+        result = await tool.handler(ctx, args)
+    except ToolError as exc:
+        return _error(call.id, str(exc)), "error"
+    except BackendError as exc:
+        status: ToolStatus = "forbidden" if exc.status_code == 403 else "error"
+        return _error(call.id, f"Backend menolak ({exc.status_code}): {exc.message}"), status
+    content = json.dumps(result, ensure_ascii=False)
+    return {"type": "tool_result", "tool_use_id": call.id, "content": content}, "done"
+
+
+def _error(tool_use_id: str, message: str) -> BetaToolResultBlockParam:
+    return {"type": "tool_result", "tool_use_id": tool_use_id, "content": message, "is_error": True}

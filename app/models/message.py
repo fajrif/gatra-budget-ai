@@ -39,6 +39,7 @@ class Message(Base):
     display: Mapped[Any | None] = mapped_column(JSONB(none_as_null=True))
     search_text: Mapped[str] = mapped_column(Text, server_default="")
     model: Mapped[str | None] = mapped_column(String(100))
+    effort: Mapped[str | None] = mapped_column(String(16))
     stop_reason: Mapped[str | None] = mapped_column(String(50))
     usage: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = created_at_column()
