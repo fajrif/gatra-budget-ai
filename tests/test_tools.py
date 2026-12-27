@@ -169,6 +169,17 @@ async def test_project_groups_carry_their_totals(
     assert output["total_nilai"] == 2_000_000_000
 
 
+async def test_no_project_groups_may_arrive_as_null(
+    ctx: ToolContext, fake_backend: FakeBackend
+) -> None:
+    fake_backend.reply("/api/project-groups", {"project_groups": None})
+
+    output = await run(ctx, "list_project_groups")
+
+    assert output["count"] == 0
+    assert output["project_groups"] == []
+
+
 def month_row(month: str, **figures: float) -> dict[str, Any]:
     keys = ("pengeluaran", "operasional", "total_pengeluaran", "tagihan", "penerimaan")
     rest = ("potongan", "manajemen_fee", "selisih")
