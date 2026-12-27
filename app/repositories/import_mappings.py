@@ -34,6 +34,18 @@ async def by_ids(session: AsyncSession, ids: Sequence[uuid.UUID]) -> list[Import
     return [by_id[i] for i in dict.fromkeys(ids) if i in by_id]
 
 
+async def of_kind(session: AsyncSession, kind: str) -> Sequence[ImportMapping]:
+    return (await session.scalars(select(ImportMapping).where(ImportMapping.kind == kind))).all()
+
+
+async def keys_starting(session: AsyncSession, prefix: str) -> Sequence[str]:
+    """The name keys (casefolded names) that start with this text."""
+    stmt = select(ImportMapping.name_key).where(
+        ImportMapping.name_key.startswith(prefix, autoescape=True)
+    )
+    return (await session.scalars(stmt)).all()
+
+
 async def name_taken(
     session: AsyncSession, name_key: str, except_id: uuid.UUID | None = None
 ) -> bool:
@@ -62,6 +74,20 @@ async def rename_on_jobs(session: AsyncSession, mapping_id: uuid.UUID, name: str
                 ImportJob.mapping, path, func.to_jsonb(cast(literal(name), Text)), type_=JSONB
             )
         )
+    )
+
+
+async def clear_on_jobs(session: AsyncSession, mapping_id: uuid.UUID) -> None:
+    """The cards that saved the template (by the user or after the upload) lose its line, so
+    they can be saved again; the cards made with it keep showing its name."""
+    without = ImportJob.mapping.op("-", return_type=JSONB)(cast(literal("template"), Text))
+    await session.execute(
+        update(ImportJob)
+        .where(
+            ImportJob.mapping[("template", "id")].astext == str(mapping_id),
+            ImportJob.mapping[("template", "origin")].astext.in_(["saved", "auto"]),
+        )
+        .values(mapping=without)
     )
 
 

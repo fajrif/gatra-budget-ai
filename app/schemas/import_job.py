@@ -78,11 +78,15 @@ class CommitResult(BaseModel):
 
 
 class TemplateRef(BaseModel):
-    """The template mapping a job was made with (or saved as), and how its file differs."""
+    """The template mapping a job was made with (used), saved as by the user (saved) or saved
+    as on its own after the upload (auto); how the file differs from it, and the values it
+    gives every row (constants: template key -> value)."""
 
     id: uuid.UUID
     name: str
     differences: list[str]
+    origin: Literal["used", "saved", "auto"] = "used"
+    constants: dict[str, str] = {}
 
 
 class ImportJobOut(BaseModel):
@@ -105,3 +109,4 @@ class ImportJobOut(BaseModel):
     result: CommitResult | None = None  # once uploaded
     errors: list[RowError] = []  # the backend's rejection of a failed upload
     template: TemplateRef | None = None
+    can_save_template: bool = False  # the card's "Simpan sebagai template" may be offered

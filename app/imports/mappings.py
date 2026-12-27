@@ -6,11 +6,17 @@ A file has a template's format when every column the template reads has the same
 how. The header may sit on another row (a title line more): the data rows move with it.
 What was true only of the sample file is not saved: its last row, the rows it skipped, and
 the year assumed for periods written without one (apply_template asks for it again).
+
+A file mapped without a template is saved on its own once it is uploaded (auto_save), under
+the name the model gave apply_mapping plus the next version ("Rekap Tagihan Invoice - Ver.2"),
+unless a template of the same kind has the same header row.
 """
 
+import re
 import uuid
 from dataclasses import dataclass
-from typing import Any, cast
+from pathlib import PurePath
+from typing import Any, Literal, cast
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -42,6 +48,10 @@ TOO_OLD = (
 )
 NOT_YOURS = "Hanya pembuat template atau admin yang bisa mengubah atau menghapus template ini."
 MAX_SHOWN_PROBLEMS = 5
+NOTE_AUTO = "format file disimpan otomatis sebagai template mapping setelah diupload"
+VERSION_JOIN = " - Ver."
+VERSION_AT_END = re.compile(r"[\s-]*\bver(?:si|\.)?\s*\d+$", re.IGNORECASE)
+BASE_MAX = NAME_MAX - len(VERSION_JOIN) - 4  # room for the version, up to 9999
 
 
 class BadName(ValueError):
@@ -105,9 +115,20 @@ def mapping_out(saved: ImportMapping, user: CurrentUser) -> ImportMappingOut:
     )
 
 
-def template_ref(saved: ImportMapping, differences: list[str]) -> dict[str, Any]:
-    """What a job made with the template keeps of it (the card's "Template mapping" line)."""
-    return {"id": str(saved.id), "name": saved.name, "differences": differences}
+type Origin = Literal["used", "saved", "auto"]
+
+
+def template_ref(
+    saved: ImportMapping, differences: list[str], origin: Origin = "used"
+) -> dict[str, Any]:
+    """What a job keeps of the template it was made with or saved as (the card's line)."""
+    return {
+        "id": str(saved.id),
+        "name": saved.name,
+        "differences": differences,
+        "origin": origin,
+        "constants": constants(saved),
+    }
 
 
 def constants(saved: ImportMapping) -> dict[str, str]:
@@ -121,9 +142,17 @@ def constants(saved: ImportMapping) -> dict[str, str]:
 
 
 async def save_from_job(
-    session: AsyncSession, backend: BackendClient, user: CurrentUser, job: ImportJob, name: str
+    session: AsyncSession,
+    backend: BackendClient,
+    user: CurrentUser,
+    job: ImportJob,
+    name: str,
+    *,
+    origin: Origin = "saved",
+    maker: str | None = None,
 ) -> ImportMapping:
     """Save how the job was mapped under a new name. The caller holds the job's row lock.
+    maker: the user's name, when known (otherwise read from the backend).
     Raises BadName (also NameTaken) or jobs.JobError."""
     cleaned = check_name(name)
     if job.status == "committing":
@@ -155,18 +184,75 @@ async def save_from_job(
         rule=rule.model_dump(mode="json"),
         fields=[field.model_dump() for field in fields],
         created_by_id=user.user_id,
-        created_by_name=await jobs.user_name(backend, user),
+        created_by_name=maker or await jobs.user_name(backend, user),
     )
     session.add(saved)
-    job.mapping = job.mapping | {"template": template_ref(saved, [])}
+    job.mapping = job.mapping | {"template": template_ref(saved, [], origin)}
     if job.conversation_id is not None:
-        jobs.add_note(job, "disimpan user sebagai template mapping", {"nama_template": cleaned})
+        action = NOTE_AUTO if origin == "auto" else "disimpan user sebagai template mapping"
+        jobs.add_note(job, action, {"nama_template": cleaned})
     try:
         await session.commit()
     except IntegrityError:  # saved meanwhile under the same name
         await session.rollback()
         raise NameTaken(NAME_TAKEN) from None
     return saved
+
+
+async def auto_save(
+    session: AsyncSession, backend: BackendClient, user: CurrentUser, job: ImportJob
+) -> ImportMapping | None:
+    """After an upload, save the file's format under the model's name plus the next version.
+    None when it is not saved: the job was made with or saved as a template, is not uploaded,
+    has no header row stored, or a template of the same kind has the same header row. The
+    caller holds the job's row lock; raises like save_from_job."""
+    headers = job.mapping.get("headers")
+    if (
+        job.status != "committed"
+        or job.conversation_id is None
+        or "template" in job.mapping
+        or headers is None
+    ):
+        return None
+    if any(
+        _same_headers(saved.headers, headers)
+        for saved in await import_mappings.of_kind(session, job.kind)
+    ):
+        return None
+    base = _base_name(job)
+    name = f"{base}{VERSION_JOIN}{await _next_version(session, base)}"
+    maker = (job.result or {}).get("committed_by")
+    return await save_from_job(session, backend, user, job, name, origin="auto", maker=maker)
+
+
+def _base_name(job: ImportJob) -> str:
+    """The model's name for the format, without quotes or a version; the template and the
+    file name when it gave none. Short enough for a version to fit."""
+    suggested = job.mapping.get("template_name") or ""
+    base = VERSION_AT_END.sub("", clean_name(suggested.replace('"', "")))
+    if not base:
+        label = TEMPLATES[jobs.kind_of(job)].label
+        stem = PurePath(job.mapping["source_filename"]).stem.replace('"', "")
+        base = clean_name(f"{label} - {stem}")
+    return base[:BASE_MAX].rstrip(" -")
+
+
+async def _next_version(session: AsyncSession, base: str) -> int:
+    """One more than the highest version saved under this name (1 for the first)."""
+    prefix = name_key(base + VERSION_JOIN)
+    versions = [
+        int(match.group(1))
+        for key in await import_mappings.keys_starting(session, prefix)
+        if (match := re.fullmatch(re.escape(prefix) + r"(\d+)", key))
+    ]
+    return max(versions, default=0) + 1
+
+
+def _same_headers(saved: list[dict[str, str]], headers: list[dict[str, str]]) -> bool:
+    def folded(row: list[dict[str, str]]) -> dict[str, str]:
+        return {header["column"]: _fold(header["name"]) for header in row}
+
+    return folded(saved) == folded(headers)
 
 
 async def rename(

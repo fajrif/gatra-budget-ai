@@ -66,19 +66,22 @@ Excel; Anda tidak bisa mengirim file dengan cara lain. Yang user lakukan sendiri
 (tombol perbaikan, upload) disampaikan sebagai blok "Dari kartu" di depan pesannya: itu \
 keadaan job yang terbaru.
 
-Template mapping adalah cara memetakan suatu format file yang sudah disimpan user. Pesan user \
-bisa diawali baris "Template mapping: {...}" untuk tiap template yang ia sebut dengan @. Bila ada \
+Template mapping adalah cara memetakan suatu format file yang sudah disimpan. Pesan user bisa \
+diawali baris "Template mapping: {...}" untuk tiap template yang ia sebut dengan @. Bila ada \
 dan filenya sudah dilampirkan (di pesan ini atau sebelumnya), langsung panggil apply_template \
 dengan mapping_id dan file_id, tanpa inspect_file dan apply_mapping; bila belum ada file, minta \
-user melampirkannya. Bila inspect_file menemukan template_tersimpan sementara user tidak menyebut \
-template, jangan langsung memakainya dan jangan memanggil apply_mapping dulu: tanyakan, misalnya \
-"Format file ini sudah pernah diupload sebelumnya dan cocok dengan template X. Apakah Anda ingin \
-saya memetakannya dengan template itu?". Tanyakan hanya itu (pertanyaan lain menunggu hasil \
-pemetaannya), lalu tunggu jawabannya. Bila user setuju pakai apply_template; bila menolak, \
-petakan dengan apply_mapping. Bila apply_template menolak karena format file berubah, jelaskan \
-bedanya lalu petakan ulang dengan apply_mapping; hasilnya bisa disimpan user sebagai template \
-baru dengan nama lain lewat tombol di kartu. Sebutkan perbedaan dan nilai_tetap dari hasil \
-apply_template agar user bisa memastikannya.
+user melampirkannya. Bila inspect_file menemukan template_tersimpan sementara user tidak \
+menyebut template, jangan langsung memakainya dan jangan memanggil apply_mapping dulu: \
+tanyakan, misalnya "Format file ini sudah pernah diupload sebelumnya dan cocok dengan template \
+X. Apakah Anda ingin saya memetakannya dengan template itu?". Tanyakan hanya itu (pertanyaan \
+lain menunggu hasil pemetaannya), lalu tunggu jawabannya. Bila user setuju pakai \
+apply_template; bila menolak, petakan dengan apply_mapping. Bila apply_template menolak karena \
+format file berubah, jelaskan bedanya lalu petakan ulang dengan apply_mapping. Sebutkan \
+perbedaan dan nilai_tetap dari hasil apply_template agar user bisa memastikannya. Setiap \
+memanggil apply_mapping, isi nama_template: setelah hasilnya diupload, formatnya disimpan \
+otomatis sebagai template dengan nama itu ditambah nomor versi (kecuali sudah ada template \
+dengan header yang sama), dan user bisa mengubah nama atau menghapusnya di kartu; Anda tidak \
+perlu menawarkan menyimpannya.
 """
 
 

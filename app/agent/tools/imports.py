@@ -187,6 +187,14 @@ def _problems(validation: Validation) -> dict[str, Any]:
 class ApplyMappingInput(Mapping):
     file_id: FileId
     template: ImportKind = Field(description="Template tujuan.")
+    nama_template: str | None = Field(
+        default=None,
+        max_length=200,
+        description="Nama format file ini, untuk menyimpannya sebagai template mapping setelah "
+        'diupload: sumber dan jenis datanya, misalnya "Rekap Tagihan Invoice ICON", tanpa '
+        'bulan, tahun atau nomor versi (sistem menambahkan " - Ver.N"). Untuk format template '
+        "yang berubah: nama template itu tanpa nomor versinya.",
+    )
 
 
 async def apply_mapping(ctx: ToolContext, args: ApplyMappingInput) -> dict[str, Any]:
@@ -195,11 +203,22 @@ async def apply_mapping(ctx: ToolContext, args: ApplyMappingInput) -> dict[str, 
         raise ToolError(f"Petakan ke template {ctx.sample_kind}: itu yang dipilih user")
     stored, sheets = await open_file(ctx, args.file_id)
     sheet = find_sheet(sheets, args.sheet)
-    mapping = Mapping.model_validate(args.model_dump(exclude={"file_id", "template"}))
+    mapping = Mapping.model_validate(
+        args.model_dump(exclude={"file_id", "template", "nama_template"})
+    )
     template = TEMPLATES[args.template]
     try:
         created = await jobs.create_jobs(
-            session, store, ctx.backend, ctx.user, conversation_id, stored, sheet, template, mapping
+            session,
+            store,
+            ctx.backend,
+            ctx.user,
+            conversation_id,
+            stored,
+            sheet,
+            template,
+            mapping,
+            template_name=args.nama_template,
         )
     except MappingError as exc:
         raise ToolError(str(exc)) from None
@@ -270,8 +289,9 @@ NOT_NAMED = (
 GONE = "Template mapping ini sudah dihapus. Petakan dengan apply_mapping."
 CHANGED = (
     "File ini tidak cocok dengan template {name}: {problem}. Formatnya berubah: jelaskan ke "
-    "user, lalu petakan ulang dengan apply_mapping; hasilnya bisa disimpan user sebagai "
-    "template baru dengan nama lain."
+    "user, lalu petakan ulang dengan apply_mapping, nama_template nama template itu tanpa "
+    "nomor versinya; setelah diupload, format baru ini disimpan otomatis sebagai versi "
+    "berikutnya."
 )
 
 

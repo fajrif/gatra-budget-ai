@@ -68,6 +68,7 @@ JOB_KEYS = {
     "result",
     "errors",
     "template",
+    "can_save_template",
 }
 
 

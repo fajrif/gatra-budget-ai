@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.tools.registry import ToolContext, ToolError
+from app.imports import mappings
 from app.models import ImportJob, Message, StoredFile
 from tests.auth import bearer, make_token
 from tests.fake_backend import FakeBackend, Handler
@@ -28,9 +29,12 @@ SP2K_FIX = {
 }
 
 
-async def ready_job(ctx: ToolContext, source: StoredFile, fake_backend: FakeBackend) -> str:
-    """A job whose four rows all pass: 3 new invoices and INV/014 updated."""
-    job_id = (await run(ctx, "apply_mapping", file_id=source.id, **MAPPING))["job_id"]
+async def ready_job(
+    ctx: ToolContext, source: StoredFile, fake_backend: FakeBackend, **more: Any
+) -> str:
+    """A job whose four rows all pass: 3 new invoices and INV/014 updated. more: other
+    apply_mapping arguments (nama_template)."""
+    job_id = (await run(ctx, "apply_mapping", file_id=source.id, **MAPPING, **more))["job_id"]
     fake_backend.reply(IMPORT, dry_run(3, updated=1))
     await run(
         ctx,
@@ -105,6 +109,7 @@ async def test_upload_imports_the_rows_once(
 
     job = await stored(db_session, job_id)
     assert (job.status, job.committed_at is not None) == ("committed", True)
+    # Its format, new, is saved as a template too (test_import_mappings.py).
     assert job.validation["notes"] == [
         {
             "job_id": job_id,
@@ -112,7 +117,13 @@ async def test_upload_imports_the_rows_once(
             "aksi": "diupload user ke sistem",
             "dibuat": 3,
             "diperbarui": 1,
-        }
+        },
+        {
+            "job_id": job_id,
+            "template": "invoices",
+            "aksi": mappings.NOTE_AUTO,
+            "nama_template": "Invoice - Rekap Tagihan - Ver.1",
+        },
     ]
 
     # Never twice: transactions and operational expenses always insert.

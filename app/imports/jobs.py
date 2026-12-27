@@ -24,7 +24,10 @@ cells that still have a problem marked.
 Stored JSON:
 - mapping: {"rule": Mapping, "source_filename", "part", "parts", "shown": [MappingShown],
   "headers": [{"column", "name"}] (the header row, for saving it as a template),
-  "template": {"id", "name", "differences"} (made with, or saved as, a template mapping)}
+  "template_name": the model's name for the format (apply_mapping), saved under it after the
+  upload (mappings.auto_save),
+  "template": {"id", "name", "differences", "origin", "constants"} (the template mapping it
+  was made with, or saved as)}
 - rows: [{"row", "values": {key: text | None}, "errors": {key: message}}]
 - validation: {"issues", "lookups", "checked", "created", "updated", "updated_keys",
   "preview_rows", "total_amount", "skipped", "applied_fixes", "output_file": FileRef,
@@ -166,10 +169,12 @@ async def create_jobs(
     template: Template,
     mapping: Mapping,
     template_ref: dict[str, Any] | None = None,
+    template_name: str | None = None,
 ) -> list[tuple[ImportJob, Validation]]:
     """Map the sheet, check its rows and store them as jobs (raises MappingError).
     conversation_id None: a sample file of the master page's Upload Template, in no chat.
-    template_ref: the template mapping it was made with."""
+    template_ref: the template mapping it was made with; template_name: the model's name
+    for the format, to save it under once uploaded."""
     check(template, mapping)
     mapped = apply(sheet, template, mapping)
     if not mapped.rows:
@@ -207,7 +212,8 @@ async def create_jobs(
                 "shown": shown,
                 "headers": headers,
             }
-            | ({"template": template_ref} if template_ref else {}),
+            | ({"template": template_ref} if template_ref else {})
+            | ({"template_name": template_name} if template_name else {}),
             rows=_stored(part, [e for e in errors if e.row in numbers]),
         )
         validation, report = await _check(backend, user.token, template, job.rows)
@@ -586,7 +592,22 @@ def job_out(job: ImportJob) -> ImportJobOut:
             "result": job.result if job.status == "committed" else None,
             "errors": (job.result or {}).get("errors", []) if job.status == "failed" else [],
             "template": job.mapping.get("template"),
+            "can_save_template": can_save_template(job),
         }
+    )
+
+
+def can_save_template(job: ImportJob) -> bool:
+    """Whether the card offers "Simpan sebagai template": every row passed, the header row is
+    stored (jobs from before template mappings have none), and the job is not already one
+    exactly (made with a template whose format differs may be saved as a new one)."""
+    template = job.mapping.get("template")
+    return (
+        job.status != "committing"
+        and not job.validation["issues"]
+        and job.validation["created"] is not None
+        and "headers" in job.mapping
+        and (template is None or bool(template["differences"]))
     )
 
 

@@ -3,9 +3,11 @@
 These are the user's own actions. The model has no tool that uploads: rows are imported for
 real only by POST /{id}/commit, after the user confirmed on the card. A refused or changed
 upload answers with the error and the job as it is now ({"error", "job"}), so the card can
-show it.
+show it. After an upload the file's format is saved as a template mapping when it is new
+(mappings.auto_save).
 """
 
+import logging
 import uuid
 
 from fastapi import APIRouter, HTTPException, status
@@ -16,12 +18,13 @@ from app.core.security import UserDep
 from app.db.engine import SessionDep
 from app.excel.templates import TEMPLATES
 from app.files.storage import FileStoreDep
-from app.imports import jobs
+from app.imports import jobs, mappings
 from app.models import ImportJob
 from app.repositories import import_jobs
 from app.schemas.import_job import ImportJobOut, RowPatches
 
 router = APIRouter(prefix="/import-jobs", tags=["import-jobs"])
+logger = logging.getLogger(__name__)
 
 NOT_FOUND = "Hasil mapping tidak ditemukan"
 CHECK_FAILED = "Sistem tidak bisa dihubungi untuk memeriksa baris. Belum ada yang diubah."
@@ -111,6 +114,7 @@ async def commit_job(
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail=COMMIT_FAILED) from None
     match outcome:
         case jobs.Outcome.COMMITTED:
+            await _save_format(session, backend, user, job)
             return jobs.job_out(job)
         case jobs.Outcome.CHANGED:
             return _with_job(status.HTTP_409_CONFLICT, CHANGED, job)
@@ -119,3 +123,18 @@ async def commit_job(
         case jobs.Outcome.UNKNOWN:
             page = TEMPLATES[jobs.kind_of(job)].label
             return _with_job(status.HTTP_504_GATEWAY_TIMEOUT, UNKNOWN.format(page=page), job)
+
+
+async def _save_format(
+    session: SessionDep, backend: BackendDep, user: UserDep, job: ImportJob
+) -> None:
+    """Save the uploaded file's format as a template (mappings.auto_save). The upload is
+    done and stays done: when this fails, the job is only without a template."""
+    try:
+        locked = await import_jobs.get_owned(session, user.user_id, job.id, lock=True)
+        if locked is not None:
+            await mappings.auto_save(session, backend, user, locked)
+    except Exception:
+        logger.warning("could not save the format of job %s as a template", job.id, exc_info=True)
+        await session.rollback()
+        await session.refresh(job)

@@ -131,9 +131,11 @@ async def rename_mapping(
 
 @router.delete("/{mapping_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_mapping(mapping_id: uuid.UUID, user: UserDep, session: SessionDep) -> Response:
-    """Cards made with it keep showing its name; a message that named it keeps its chip."""
+    """Cards made with it keep showing its name, cards that saved it lose it (they may be
+    saved again); a message that named it keeps its chip."""
     saved = await _found(session, mapping_id, lock=True)
     _check_manager(saved, user)
+    await import_mappings.clear_on_jobs(session, saved.id)
     await session.delete(saved)
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

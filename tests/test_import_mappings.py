@@ -1,6 +1,7 @@
 """Template mappings: saving a card's mapping, the master page's endpoints, using a template in
-the chat (apply_template, the offer of inspect_file, @ in a message) and the sample upload of
-the master page's Upload Template (/ai/v1/import-mappings)."""
+the chat (apply_template, the offer of inspect_file, @ in a message), the sample upload of
+the master page's Upload Template (/ai/v1/import-mappings) and the format saved on its own
+after an upload."""
 
 import io
 import json
@@ -24,7 +25,7 @@ from tests.fake_backend import FakeBackend
 from tests.fake_claude import FakeClaude
 from tests.import_setup import JOB_KEYS, MAPPING, PROJECT, dry_run, run, stored_file
 from tests.test_chat import events
-from tests.test_import_jobs_api import ready_job
+from tests.test_import_jobs_api import IMPORTED, answer, backend_import, ready_job
 from tests.test_mapping import HEADER, tagihan_xlsx
 
 URL = "/ai/v1/import-mappings"
@@ -123,7 +124,14 @@ async def test_a_clean_card_is_saved_as_a_template(
     )
     # The card now names the template, and the model hears of it at the next turn.
     card = (await api.get(f"/ai/v1/import-jobs/{template['job_id']}")).json()
-    assert card["template"] == {"id": template["id"], "name": NAME, "differences": []}
+    assert card["template"] == {
+        "id": template["id"],
+        "name": NAME,
+        "differences": [],
+        "origin": "saved",
+        "constants": {"metode_pembayaran": "Kontrak"},
+    }
+    assert card["can_save_template"] is False  # it is one now
     job = await db_session.get(ImportJob, uuid.UUID(template["job_id"]), populate_existing=True)
     assert job is not None
     assert job.validation["notes"][-1]["aksi"] == "disimpan user sebagai template mapping"
@@ -181,8 +189,9 @@ async def test_everyone_sees_a_template_but_only_its_maker_or_an_admin_manages_i
     response = await api.delete(url)  # its maker
     assert response.status_code == 204
     assert (await api.get(url)).status_code == 404
+    # The card that saved it may save it again (a card made with it: see the next test).
     card = (await api.get(f"/ai/v1/import-jobs/{template['job_id']}")).json()
-    assert card["template"]["name"] == "Rekap ICON - Ver.2"  # the card still says what it used
+    assert (card["template"], card["can_save_template"]) == (None, True)
 
 
 async def test_a_rename_keeps_names_unique(
@@ -222,9 +231,21 @@ async def test_a_template_is_used_only_once_the_user_named_it(
     assert output["baris"] == 4  # the same rows as mapping it by hand
     (card,) = ctx.parts
     assert card["show_mapping"] is False
-    assert card["job"]["template"] == {"id": template["id"], "name": NAME, "differences": []}
+    assert card["job"]["template"] == {
+        "id": template["id"],
+        "name": NAME,
+        "differences": [],
+        "origin": "used",
+        "constants": {"metode_pembayaran": "Kontrak"},
+    }
+    assert card["job"]["can_save_template"] is False
     used = (await api.get(f"{URL}/{template['id']}")).json()
     assert used["use_count"] == 1 and used["last_used_at"] is not None
+
+    # Deleted, the template stays named on the card made with it: that is what it used.
+    assert (await api.delete(f"{URL}/{template['id']}")).status_code == 204
+    shown = (await api.get(f"/ai/v1/import-jobs/{card['job']['id']}")).json()
+    assert shown["template"]["name"] == NAME
 
 
 async def test_other_columns_may_differ_but_a_read_column_may_not(
@@ -375,3 +396,115 @@ async def test_a_sample_the_model_cannot_map_is_explained(
     (result,) = fake_claude.body()["messages"][-1]["content"]
     assert result["is_error"] is True
     assert result["content"] == "Petakan ke template invoices: itu yang dipilih user"
+
+
+async def upload(api: httpx2.AsyncClient, fake_backend: FakeBackend, job_id: str) -> dict[str, Any]:
+    """The card's "Upload ke Sistem"; the card after it."""
+    backend_import(fake_backend, answer(200, IMPORTED))
+    fake_backend.reply("/api/me", {"full_name": "Budi Santoso"})
+    response = await api.post(f"/ai/v1/import-jobs/{job_id}/commit")
+    assert response.status_code == 200, response.text
+    card = response.json()
+    assert card["status"] == "committed"
+    return card
+
+
+async def test_an_uploaded_format_is_saved_as_its_next_version(
+    api: httpx2.AsyncClient,
+    ctx: ToolContext,
+    source: StoredFile,
+    db_session: AsyncSession,
+    fake_backend: FakeBackend,
+    tmp_path: Path,
+) -> None:
+    named = 'Rekap "Tagihan" Invoice ICON - Ver.3'  # the quotes and the version are dropped
+    first = await ready_job(ctx, source, fake_backend, nama_template=named)
+    assert (await api.get(f"/ai/v1/import-jobs/{first}")).json()["can_save_template"] is True
+
+    card = await upload(api, fake_backend, first)
+
+    saved = card["template"]
+    assert saved == {
+        "id": saved["id"],
+        "name": "Rekap Tagihan Invoice ICON - Ver.1",
+        "differences": [],
+        "origin": "auto",
+        "constants": {"metode_pembayaran": "Kontrak"},
+    }
+    assert card["can_save_template"] is False
+    template = (await api.get(f"{URL}/{saved['id']}")).json()
+    assert (template["created_by"], template["headers"]) == ("Budi Santoso", HEADER)
+    assert (template["use_count"], template["can_manage"]) == (0, True)
+    job = await db_session.get(ImportJob, uuid.UUID(first), populate_existing=True)
+    assert job is not None
+    assert job.validation["notes"][-1] == {
+        "job_id": first,
+        "template": "invoices",
+        "aksi": mappings.NOTE_AUTO,
+        "nama_template": "Rekap Tagihan Invoice ICON - Ver.1",
+    }
+    assert await mappings.auto_save(db_session, ctx.backend, ctx.user, job) is None  # once
+
+    # The same header row again: a template has it already.
+    again = await upload(
+        api, fake_backend, await ready_job(ctx, source, fake_backend, nama_template="Lain")
+    )
+    assert (again["template"], again["can_save_template"]) == (None, True)
+
+    # A changed format (a column more) becomes the next version.
+    changed = await attach(ctx, db_session, tmp_path, changed_file(J3="Keterangan"))
+    third = await ready_job(ctx, changed, fake_backend, nama_template="Rekap Tagihan Invoice ICON")
+    card = await upload(api, fake_backend, third)
+    assert card["template"]["name"] == "Rekap Tagihan Invoice ICON - Ver.2"
+    listed = (await api.get(URL)).json()["mappings"]
+    assert [item["name"] for item in listed] == [
+        "Rekap Tagihan Invoice ICON - Ver.2",
+        "Rekap Tagihan Invoice ICON - Ver.1",
+    ]
+
+    # Deleted from the card, it may be saved by hand again.
+    assert (await api.delete(f"{URL}/{saved['id']}")).status_code == 204
+    shown = (await api.get(f"/ai/v1/import-jobs/{first}")).json()
+    assert (shown["template"], shown["can_save_template"]) == (None, True)
+
+
+async def test_an_upload_stays_done_when_its_format_cannot_be_saved(
+    api: httpx2.AsyncClient,
+    ctx: ToolContext,
+    source: StoredFile,
+    fake_backend: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_id = await ready_job(ctx, source, fake_backend, nama_template="Rekap ICON")
+
+    async def broken(*args: Any) -> None:
+        raise RuntimeError("the template could not be stored")
+
+    monkeypatch.setattr(mappings, "auto_save", broken)
+    card = await upload(api, fake_backend, job_id)
+
+    assert (card["template"], card["can_save_template"]) == (None, True)
+    assert card["result"]["created"] == 3
+    assert (await api.get(URL)).json()["mappings"] == []
+
+
+@pytest.mark.parametrize(
+    ("named", "base"),
+    [
+        ('Rekap "ICON"  Tagihan - Ver.3', "Rekap ICON Tagihan"),
+        ("Laporan Biaya Versi 2", "Laporan Biaya"),
+        ("Driver 2", "Driver 2"),
+        (None, "Invoice - Rekap Tagihan"),  # the template and the file
+        (" ver.4 ", "Invoice - Rekap Tagihan"),
+    ],
+)
+def test_the_name_a_format_is_saved_under(named: str | None, base: str) -> None:
+    mapping: dict[str, Any] = {"source_filename": "Rekap Tagihan.xlsx", "template_name": named}
+    assert mappings._base_name(ImportJob(kind="invoices", mapping=mapping)) == base
+
+
+def test_a_long_name_leaves_room_for_the_version() -> None:
+    job = ImportJob(kind="invoices", mapping={"template_name": "Rekap " * 40})
+    base = mappings._base_name(job)
+    assert len(base) <= mappings.BASE_MAX
+    assert len(f"{base}{mappings.VERSION_JOIN}9999") <= mappings.NAME_MAX
