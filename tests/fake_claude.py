@@ -36,6 +36,7 @@ class FakeClaude:
         # A callable answers from the request: a tool input that needs an id made meanwhile.
         self.responses: list[httpx2.Response | Callable[[httpx2.Request], httpx2.Response]] = []
         self.requests: list[httpx2.Request] = []
+        self.queued = 0  # answers queued so far; the Nth has request id "req_test_N"
 
     def answer(self, *chunks: str, stop_reason: str = "end_turn") -> None:
         """Queue a streamed answer: a (hidden) thinking block, then text in these chunks."""
@@ -80,7 +81,13 @@ class FakeClaude:
             "content": [],
             "stop_reason": None,
             "stop_sequence": None,
-            "usage": {"input_tokens": 12, "output_tokens": 1},
+            # Every answer uses 12 + 100 + 7 = 119 tokens that the daily quota counts.
+            "usage": {
+                "input_tokens": 12,
+                "cache_creation_input_tokens": 100,
+                "cache_read_input_tokens": 1000,
+                "output_tokens": 1,
+            },
         }
         thinking = {"type": "thinking", "thinking": "", "signature": ""}
         events = [
@@ -100,11 +107,9 @@ class FakeClaude:
             },
             {"type": "message_stop"},
         ]
-        self.responses.append(
-            httpx2.Response(
-                200, headers={"content-type": "text/event-stream"}, content=_sse(events)
-            )
-        )
+        self.queued += 1
+        headers = {"content-type": "text/event-stream", "request-id": f"req_test_{self.queued}"}
+        self.responses.append(httpx2.Response(200, headers=headers, content=_sse(events)))
 
     def fail(self, status_code: int, error_type: str) -> None:
         """Queue an API error, e.g. 529 overloaded_error."""

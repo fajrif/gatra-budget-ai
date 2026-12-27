@@ -13,5 +13,14 @@ from app.models.import_job import ImportJob
 from app.models.import_mapping import ImportMapping
 from app.models.message import Message
 from app.models.stored_file import StoredFile
+from app.models.token_usage import TokenUsage
 
-__all__ = ["Base", "Conversation", "ImportJob", "ImportMapping", "Message", "StoredFile"]
+__all__ = [
+    "Base",
+    "Conversation",
+    "ImportJob",
+    "ImportMapping",
+    "Message",
+    "StoredFile",
+    "TokenUsage",
+]

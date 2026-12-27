@@ -6,13 +6,11 @@ blocks of running conversations no longer match it; chat.py asks the API to drop
 """
 
 import json
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from app.core.clock import today_wib
 from app.models import ImportMapping
 from app.schemas.files import FileRef
-
-WIB = timezone(timedelta(hours=7), "WIB")  # Asia/Jakarta, which has no daylight saving
 
 SYSTEM_PROMPT = """\
 Anda adalah asisten AI di Gatra Budget, aplikasi pencatatan anggaran proyek: proyek, transaksi \
@@ -89,7 +87,7 @@ def today_note() -> dict[str, str]:
     """The date, as a text block in front of each user message. Not in SYSTEM_PROMPT, which
     must stay the same for the cache to hold; stored with the message, so a replay keeps the
     date it was asked on."""
-    return {"type": "text", "text": f"Tanggal hari ini: {datetime.now(WIB).date().isoformat()}"}
+    return {"type": "text", "text": f"Tanggal hari ini: {today_wib().isoformat()}"}
 
 
 def card_note(notes: list[dict[str, Any]]) -> dict[str, str]:

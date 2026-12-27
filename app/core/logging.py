@@ -4,6 +4,8 @@ import sys
 from datetime import UTC, datetime
 from typing import Any
 
+from app.core import request_id
+
 
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
@@ -13,6 +15,8 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "message": record.getMessage(),
         }
+        if (current_request := request_id.current.get()) is not None:
+            payload["request_id"] = current_request
         for key, value in record.__dict__.items():
             if key.startswith("_") or key in {
                 "args",

@@ -12,6 +12,7 @@ from typing import Any
 import httpx2
 import pytest
 from openpyxl import load_workbook
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.sample import SAMPLE_PROMPT
@@ -19,8 +20,10 @@ from app.agent.tools.registry import ToolContext, ToolError
 from app.api.chat import MAPPING_GONE
 from app.api.import_jobs import SAMPLE
 from app.imports import mappings
-from app.models import ImportJob, ImportMapping, Message, StoredFile
-from tests.auth import bearer, make_token
+from app.llm.usage import Usage
+from app.models import ImportJob, ImportMapping, Message, StoredFile, TokenUsage
+from app.repositories import token_usage
+from tests.auth import USER_ID, bearer, make_token
 from tests.fake_backend import FakeBackend
 from tests.fake_claude import FakeClaude
 from tests.import_setup import JOB_KEYS, MAPPING, PROJECT, dry_run, run, stored_file
@@ -378,7 +381,7 @@ async def test_a_sample_file_is_mapped_without_a_chat(
 
 
 async def test_a_sample_the_model_cannot_map_is_explained(
-    api: httpx2.AsyncClient, fake_claude: FakeClaude
+    api: httpx2.AsyncClient, db_session: AsyncSession, fake_claude: FakeClaude
 ) -> None:
     fake_claude.call_tool_from("apply_mapping", sample_mapping(template="projects"))
     fake_claude.answer("File ini tidak punya kolom No Invoice.")
@@ -396,6 +399,26 @@ async def test_a_sample_the_model_cannot_map_is_explained(
     (result,) = fake_claude.body()["messages"][-1]["content"]
     assert result["is_error"] is True
     assert result["content"] == "Petakan ke template invoices: itu yang dipilih user"
+    # Both responses count toward the user's daily quota, though nothing was mapped.
+    used = await db_session.scalar(select(TokenUsage.requests).where(TokenUsage.user_id == USER_ID))
+    assert used == 2
+
+
+async def test_a_used_up_quota_refuses_a_sample_before_claude_is_asked(
+    api: httpx2.AsyncClient, db_session: AsyncSession, fake_claude: FakeClaude
+) -> None:
+    await token_usage.add(db_session, USER_ID, Usage(requests=1, output_tokens=1_000_000))
+    await db_session.commit()
+
+    response = await api.post(
+        f"{URL}/upload",
+        files={"file": ("Rekap Tagihan.xlsx", tagihan_xlsx(), XLSX)},
+        data={"kind": "invoices"},
+    )
+
+    assert response.status_code == 429
+    assert fake_claude.requests == []
+    assert await db_session.scalar(select(func.count()).select_from(StoredFile)) == 0
 
 
 async def upload(api: httpx2.AsyncClient, fake_backend: FakeBackend, job_id: str) -> dict[str, Any]:

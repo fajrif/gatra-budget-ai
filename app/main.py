@@ -4,6 +4,7 @@ from app.api.router import api_router
 from app.core.config import get_settings
 from app.core.errors import install_error_handlers
 from app.core.logging import configure_logging
+from app.core.request_id import RequestIdMiddleware
 
 settings = get_settings()
 configure_logging(settings.log_level)
@@ -18,6 +19,7 @@ app = FastAPI(
     redoc_url=None,
 )
 install_error_handlers(app)
+app.add_middleware(RequestIdMiddleware)
 app.include_router(api_router)
 
 

@@ -5,10 +5,14 @@ reads the file and maps it with the chat's own tools (inspect_file, read_rows, a
 apply_mapping limited to that template (ToolContext.sample_kind). The job belongs to no
 conversation and is never uploaded (the commit endpoint refuses it): the dialog shows it, and
 the user saves its mapping as a template (POST /ai/v1/import-mappings) once every row passed.
-The loop stops as soon as a job exists. Nothing of the exchange with the model is stored.
+The loop stops as soon as a job exists. Nothing of the exchange with the model is stored,
+except its tokens (the caller adds them to the user's day) and one log line.
 """
 
+import logging
+import time
 import uuid
+from dataclasses import dataclass, field
 from typing import cast
 
 import anthropic
@@ -26,8 +30,11 @@ from app.core.security import CurrentUser
 from app.excel.templates import TEMPLATES, ImportKind
 from app.files.attached import AttachedFiles
 from app.files.storage import FileStore
+from app.llm.usage import Usage
 from app.models import ImportJob, StoredFile
 from app.schemas.files import FileRef
+
+logger = logging.getLogger(__name__)
 
 MAX_ROUNDS = 8
 MAX_REASON = 600  # characters of the model's explanation shown in the dialog
@@ -54,6 +61,15 @@ class SampleNotMapped(Exception):
     """The model did not map the file; the message says why, for the user."""
 
 
+@dataclass
+class _Trace:
+    """For the log line of one sample mapping."""
+
+    tool_calls: int = 0
+    request_ids: list[str] = field(default_factory=list)  # Anthropic's, one per response
+    started: float = field(default_factory=time.monotonic)
+
+
 async def map_sample(
     session: AsyncSession,
     client: anthropic.AsyncAnthropic,
@@ -63,9 +79,51 @@ async def map_sample(
     user: CurrentUser,
     source: StoredFile,
     kind: ImportKind,
+    usage: Usage,
 ) -> ImportJob:
     """The job of the sample file (the first, if it had to be split). Raises SampleNotMapped,
-    or anthropic.APIError when Claude could not be reached."""
+    or anthropic.APIError when Claude could not be reached. The tokens of every response are
+    added to `usage`, also when it raises."""
+    trace = _Trace()
+    outcome = "error"
+    try:
+        job = await _map(
+            session, client, backend, store, settings, user, source, kind, usage, trace
+        )
+        outcome = "mapped"
+        return job
+    except SampleNotMapped:
+        outcome = "not_mapped"
+        raise
+    finally:
+        logger.info(
+            "sample mapping",
+            extra={
+                "user_id": str(user.user_id),
+                "kind": kind,
+                "model": settings.llm_model,
+                "effort": settings.llm_effort,
+                "status": outcome,
+                "tool_calls": trace.tool_calls,
+                **usage.as_dict(),
+                "latency_ms": round((time.monotonic() - trace.started) * 1000),
+                "anthropic_request_ids": trace.request_ids,
+            },
+        )
+
+
+async def _map(
+    session: AsyncSession,
+    client: anthropic.AsyncAnthropic,
+    backend: BackendClient,
+    store: FileStore,
+    settings: Settings,
+    user: CurrentUser,
+    source: StoredFile,
+    kind: ImportKind,
+    usage: Usage,
+    trace: _Trace,
+) -> ImportJob:
     ctx = ToolContext(
         backend,
         user,
@@ -90,7 +148,10 @@ async def map_sample(
             fallbacks="default" if fallback else omit,
             betas=[THINKING_BETA, FALLBACK_BETA] if fallback else [THINKING_BETA],
         ) as stream:
+            if stream.request_id:
+                trace.request_ids.append(stream.request_id)
             response = await stream.get_final_message()
+        usage.add(response.usage)
         if response.stop_reason == "refusal":
             raise SampleNotMapped(REFUSED)
         if response.stop_reason != "tool_use":
@@ -99,6 +160,7 @@ async def map_sample(
         results = []
         for call in response.content:
             if call.type == "tool_use":
+                trace.tool_calls += 1
                 result, _ = await run_tool(SAMPLE.tools.get(call.name), ctx, call)
                 results.append(result)
         shown = [

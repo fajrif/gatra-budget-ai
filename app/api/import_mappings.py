@@ -7,6 +7,7 @@ Upload maps a sample file without a chat (app/agent/sample.py) and answers with 
 the dialog shows; saving it is the same POST as from a chat card.
 """
 
+import logging
 import uuid
 from typing import Annotated
 
@@ -19,13 +20,15 @@ from app.api.files import save_upload
 from app.clients.backend import BackendDep
 from app.core.config import SettingsDep
 from app.core.security import CurrentUser, UserDep
-from app.db.engine import SessionDep
+from app.db.engine import SessionDep, SessionFactoryDep
 from app.excel.templates import ImportKind
 from app.files.storage import FileStoreDep
 from app.imports import jobs, mappings
+from app.llm import quota
 from app.llm.client import AnthropicDep
+from app.llm.usage import Usage
 from app.models import ImportMapping
-from app.repositories import import_jobs, import_mappings
+from app.repositories import import_jobs, import_mappings, token_usage
 from app.schemas.import_job import ImportJobOut
 from app.schemas.import_mapping import (
     ImportMappingList,
@@ -33,6 +36,8 @@ from app.schemas.import_mapping import (
     RenameMapping,
     SaveMapping,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/import-mappings", tags=["import-mappings"])
 
@@ -72,6 +77,7 @@ async def read_mapping(
     "/upload",
     responses={
         422: {"description": "The AI could not map the file to this template; error says why"},
+        429: {"description": "The user's daily token quota is used up"},
         502: {"description": "Claude could not be reached"},
     },
 )
@@ -84,16 +90,34 @@ async def upload_sample(
     store: FileStoreDep,
     backend: BackendDep,
     client: AnthropicDep,
+    factory: SessionFactoryDep,
 ) -> ImportJobOut:
     """Map a sample file to the template the user chose, without a chat."""
+    await quota.check(session, settings, user.user_id)
     source = await save_upload(file, user, session, settings, store)
+    used = Usage()
     try:
-        job = await sample.map_sample(session, client, backend, store, settings, user, source, kind)
+        job = await sample.map_sample(
+            session, client, backend, store, settings, user, source, kind, used
+        )
     except sample.SampleNotMapped as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from None
     except anthropic.APIError:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail=BUSY) from None
+    finally:
+        await _count_tokens(factory, user, used)
     return jobs.job_out(job)
+
+
+async def _count_tokens(factory: SessionFactoryDep, user: CurrentUser, used: Usage) -> None:
+    """Add a sample's tokens to the user's day, in a session of its own: whatever state the
+    mapping left the request's session in, the job it returns stays readable."""
+    try:
+        async with factory() as session:
+            await token_usage.add(session, user.user_id, used)
+            await session.commit()
+    except Exception:
+        logger.warning("could not count the tokens of a sample mapping", exc_info=True)
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)

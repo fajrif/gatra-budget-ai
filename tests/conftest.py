@@ -31,6 +31,8 @@ os.environ.setdefault("APP_ENV", "test")
 os.environ.setdefault("JWT_SECRET", "test-secret")
 os.environ.setdefault("LLM_MODEL", "claude-haiku-5-5")
 os.environ.setdefault("LLM_EFFORT", "low")
+# No retention sweeps in the background of a test; tests/test_retention.py runs them itself.
+os.environ.setdefault("AI_RETENTION_INTERVAL_HOURS", "0")
 
 ALEMBIC_INI = Path(__file__).resolve().parent.parent / "alembic.ini"
 TABLES = ", ".join(table.name for table in Base.metadata.sorted_tables)

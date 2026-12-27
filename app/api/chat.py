@@ -18,6 +18,7 @@ from app.db.engine import SessionDep
 from app.db.readonly import ReadOnlyDBDep
 from app.files.storage import FileStoreDep
 from app.imports import jobs
+from app.llm import quota
 from app.llm.client import AnthropicDep
 from app.models import Message
 from app.repositories import conversations, files, import_mappings, messages
@@ -41,8 +42,10 @@ async def start_turn(
     session: SessionDep,
     settings: SettingsDep,
 ) -> Turn:
-    """Lock the conversation, attach the files and store the user's message, before the stream
-    starts: an error raised here is still an ordinary JSON response (400/404/409)."""
+    """Check the quota, lock the conversation, attach the files and store the user's message,
+    before the stream starts: an error raised here is still an ordinary JSON response
+    (400/404/409/429)."""
+    await quota.check(session, settings, user.user_id)
     if not await conversations.lock_turn(session, conversation.id):
         raise HTTPException(
             status.HTTP_409_CONFLICT, detail="Percakapan ini masih menjawab pesan sebelumnya"
