@@ -42,3 +42,13 @@ async def counted_on(session: AsyncSession, user_id: uuid.UUID, day: date) -> in
         TokenUsage.input_tokens + TokenUsage.cache_creation_input_tokens + TokenUsage.output_tokens
     ).where(TokenUsage.user_id == user_id, TokenUsage.day == day)
     return await session.scalar(stmt) or 0
+
+
+async def since(session: AsyncSession, user_id: uuid.UUID, first: date) -> list[TokenUsage]:
+    """The user's days from `first` on, newest first."""
+    stmt = (
+        select(TokenUsage)
+        .where(TokenUsage.user_id == user_id, TokenUsage.day >= first)
+        .order_by(TokenUsage.day.desc())
+    )
+    return list(await session.scalars(stmt))

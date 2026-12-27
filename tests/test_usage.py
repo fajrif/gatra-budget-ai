@@ -199,3 +199,41 @@ def test_log_lines_written_during_a_request_carry_its_id() -> None:
         assert json.loads(JsonFormatter().format(record))["request_id"] == "req-1"
     finally:
         request_id.current.reset(token)
+
+
+async def test_the_profile_shows_the_users_own_last_30_days(
+    api: httpx2.AsyncClient, db_session: AsyncSession
+) -> None:
+    await use(db_session, 1200)
+    await use(db_session, 300, days_ago=29)
+    await use(db_session, 999, days_ago=30)  # too old
+    await token_usage.add(db_session, uuid.uuid4(), Usage(requests=1, input_tokens=5))  # not theirs
+    await db_session.commit()
+
+    response = await api.get("/ai/v1/me/usage")
+
+    assert response.status_code == 200
+    usage = response.json()
+    today = today_wib()
+    assert usage["today"] == today.isoformat()
+    assert (usage["daily_limit"], usage["used_today"]) == (1_000_000, 1200)
+    assert usage["resets_at"] == f"{(today + timedelta(days=1)).isoformat()}T00:00:00+07:00"
+    assert [(d["day"], d["counted_tokens"]) for d in usage["days"]] == [
+        (today.isoformat(), 1200),
+        ((today - timedelta(days=29)).isoformat(), 300),
+    ]
+    assert usage["days"][0] == {
+        "day": today.isoformat(),
+        "requests": 1,
+        "counted_tokens": 1200,
+        "input_tokens": 1200,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "output_tokens": 0,
+    }
+    assert (usage["chat_retention_days"], usage["file_ttl_days"]) == (180, 7)
+
+
+async def test_a_user_who_never_used_the_ai_sees_nothing_used(api: httpx2.AsyncClient) -> None:
+    usage = (await api.get("/ai/v1/me/usage")).json()
+    assert (usage["used_today"], usage["days"]) == (0, [])
