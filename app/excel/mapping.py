@@ -134,6 +134,12 @@ class Blocks(BaseModel):
         default=None, ge=1, description="Baris judul blok. Kosong: sama dengan header_row."
     )
 
+    once: bool = Field(
+        default=False,
+        description="true: tiap baris sheet menjadi satu baris template, hanya bila ada blok "
+        "terpilih yang terisi. Untuk membuat proyek dari sheet tagihan: pilih blok satu tahun.",
+    )
+
     @field_validator("first", "start", "last")
     @classmethod
     def _letters(cls, value: str | None) -> str | None:
@@ -176,6 +182,11 @@ class FieldRule(BaseModel):
     )
     fallback: Fallback | None = Field(
         default=None, description="Sumber pengganti bila sumber utama kosong di suatu baris."
+    )
+    contains: dict[str, str] = Field(
+        default_factory=dict,
+        description='Kata di dalam nilai -> nilai template, mis. {"EOS": "EOS", "SDM": "TAD"}; '
+        "yang pertama cocok dipakai, tanpa kata yang cocok kosong (lalu fallback).",
     )
     only_if_short: bool = Field(
         default=False,
@@ -264,15 +275,17 @@ class Mapping(BaseModel):
     )
     stop_at_total: bool | None = Field(
         default=None,
-        description="true: baris total pertama mengakhiri data, isi di bawahnya (catatan, rekap) "
-        "tidak dibaca. false: data berlanjut di bawahnya.",
+        description="Biasanya kosong: dengan blocks, data berakhir di baris total. Isi false "
+        "hanya bila read_rows memperlihatkan data proyek berlanjut di bawah baris total; catatan "
+        "atau rekap uang masuk bukan data. true: berhenti di sana juga tanpa blocks.",
     )
     existing: Existing | None = Field(
         default=None,
-        description="Hanya invoice dengan nomor {urut}: untuk proyek dan periode yang sudah punya "
-        "invoice di sistem. skip: lewati. update: perbarui yang di sistem masih Submit (nomornya "
-        "tetap), lewati yang sudah Kliring. new: tetap buat invoice baru. Isi hanya sesuai "
-        "jawaban user.",
+        description="Hanya untuk nomor {urut}: invoice yang proyek dan periodenya sudah punya "
+        "invoice di sistem, atau proyek yang judul dan masa kontraknya sudah ada. skip: "
+        "lewati. update: perbarui yang di sistem masih Submit (nomornya "
+        "tetap), lewati yang sudah Kliring. new: tetap buat baru. update hanya untuk invoice. "
+        "Isi hanya sesuai jawaban user.",
     )
     fields: list[FieldRule] = Field(min_length=1)
     date_order: DateOrder = Field(
@@ -349,7 +362,13 @@ def check(template: Template, mapping: Mapping) -> None:
                 raise MappingError(f"format {rule.key}: {unknown_token[0]} tidak dikenal")
             if not rule.letters() and not _TOKEN.search(rule.format):
                 raise MappingError(f"format {rule.key} tidak memakai kolom file; pakai constant")
-        fixed = [rule.constant, rule.fallback.constant if rule.fallback else None]
+        if rule.contains and rule.value_map:
+            raise MappingError(f"{rule.key}: pakai contains atau value_map, tidak keduanya")
+        fixed = [
+            *rule.contains.values(),
+            rule.constant,
+            rule.fallback.constant if rule.fallback else None,
+        ]
         if rule.if_filled:
             fixed += [rule.if_filled.filled, rule.if_filled.empty]
         for value in [text for text in fixed if text] + list(rule.value_map.values()):
@@ -368,6 +387,10 @@ def _check_blocks(mapping: Mapping) -> None:
         return
     first = column_index(blocks.first)
     inside = {letter for letter in letters if 0 <= column_index(letter) - first < blocks.width}
+    if blocks.once:
+        if inside or any(rule.block_title for rule in mapping.fields):
+            raise MappingError("once: satu baris mewakili semua blok; petakan kolom di luar blok")
+        return
     if not inside:
         raise MappingError("blocks diisi, tetapi tidak ada kolom blok pertama yang dipetakan")
     if set(mapping.fill_down) & inside:
@@ -440,8 +463,7 @@ def apply(sheet: Sheet, template: Template, mapping: Mapping) -> Mapped:
     for line in _lines(sheet, mapping, header, first, last, blocks, names, amounts, skipped):
         number, origin = line.index + 1, None
         if line.block is not None:
-            title = title_text(line.block.title)
-            number, origin = len(rows) + 2, f"baris {line.index + 1}, {title}"
+            number, origin = len(rows) + 2, _origin(mapping, line.index, line.block)
         values: Values = dict.fromkeys(template.keys)
         unread: set[str] = set()
         for rule in order:
@@ -453,12 +475,21 @@ def apply(sheet: Sheet, template: Template, mapping: Mapping) -> Mapped:
                 continue
             values[rule.key] = value
             shown = to_text(raw)
-            if rule.key in examples or rule.value_map or rule.constant is not None:
+            if rule.key in examples or rule.value_map or rule.contains or rule.constant is not None:
                 continue
             if shown is not None and value is not None and value != shown:
                 examples[rule.key] = (_cut(shown), value)
         rows.append(Row(number, values, origin))
     return Mapped(rows, errors, skipped, names, examples)
+
+
+def _origin(mapping: Mapping, index: int, block: Block) -> str:
+    """Where a block's row is, so that the user finds it: "baris 3, Juli 2024 (kolom AB-AF)"."""
+    assert mapping.blocks is not None
+    left = column_index(mapping.blocks.first) + block.offset
+    right = left + mapping.blocks.width - 1
+    letters = column_letter(left) + (f"-{column_letter(right)}" if right > left else "")
+    return f"baris {index + 1}, {title_text(block.title)} (kolom {letters})"
 
 
 def title_text(title: Cell) -> str:
@@ -508,15 +539,18 @@ def _data_range(
     total = next((i for i in range(first, last) if is_total_row(sheet.rows[i])), None)
     if total is None or not any(sheet.rows[total + 1 : last]) or mapping.stop_at_total is False:
         return first, last
-    if mapping.stop_at_total:
-        skipped.append(Skipped(total + 1, f"baris total; baris {total + 2}-{last} tidak dibaca"))
-        return first, total
-    if mapping.blocks is not None and mapping.last_row is None:
-        # Notes under the total fill the columns of a block as well: never read them unasked.
+    undecided = mapping.stop_at_total is None and mapping.blocks is not None
+    if undecided and any(is_total_row(row) for row in sheet.rows[total + 1 : last]):
         raise MappingError(
-            f"Ada isi di bawah baris total (baris {total + 1}). Lihat dengan read_rows, lalu isi "
-            "stop_at_total: true bila itu catatan atau rekap, false bila data berlanjut."
+            f"Ada beberapa baris total (yang pertama baris {total + 1}). Lihat dengan read_rows, "
+            "lalu isi stop_at_total: false bila itu subtotal kelompok, true bila data berakhir di "
+            "yang pertama."
         )
+    if mapping.stop_at_total or undecided:
+        # Notes under the total fill the columns of a block as well: they would read as rows.
+        reason = f"baris total; baris {total + 2}-{last} di bawahnya tidak dibaca"
+        skipped.append(Skipped(total + 1, reason))
+        return first, total
     return first, last
 
 
@@ -574,7 +608,17 @@ def _lines(
                 cells[col] = carried.get(col)
             else:
                 carried[col] = cells[col]
-        if blocks is None:
+        if blocks is not None and mapping.blocks is not None and mapping.blocks.once:
+            first_col, width = column_index(mapping.blocks.first), mapping.blocks.width
+            used = any(
+                sheet.cell(index, first_col + block.offset + col) not in (None, 0)
+                for block in blocks
+                for col in range(width)
+            )
+            if not used:
+                skipped.append(Skipped(number, "tidak terisi di blok yang dipilih"))
+                continue
+        if blocks is None or (mapping.blocks is not None and mapping.blocks.once):
             yield _Line(index, cells, None)
             continue
         filled = False
@@ -582,9 +626,8 @@ def _lines(
             shared = [c for c in inside & amounts if (index, c + block.offset) in merged]
             if any(merged[index, col + block.offset] for col in shared):
                 filled = True
-                title = title_text(block.title)
                 reason = "nilai satu sel gabungan dengan baris di atasnya: dihitung sekali"
-                skipped.append(Skipped(number, reason, f"baris {number}, {title}"))
+                skipped.append(Skipped(number, reason, _origin(mapping, index, block)))
                 continue
             own = {col: _cell(sheet, merged, index, col + block.offset) for col in inside}
             if any(value is not None and value != 0 for value in own.values()):
@@ -686,6 +729,9 @@ def read(target: TemplateField, raw: Cell, rule: FieldRule | None, mapping: Mapp
         mapped = _look_up(rule.value_map, raw)
         if mapped is not None:
             raw = mapped or None
+    if rule is not None and rule.contains:
+        text = _fold(to_text(raw) or "")
+        raw = next((value for word, value in rule.contains.items() if _fold(word) in text), None)
     return normalize(
         target, raw, order=mapping.date_order, decimal=mapping.decimal, year=mapping.year
     )

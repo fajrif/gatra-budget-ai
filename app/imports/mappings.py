@@ -180,7 +180,7 @@ async def save_from_job(
     rule = Mapping.model_validate(job.mapping["rule"]).model_copy(
         update={"last_row": None, "skip_rows": [], "year": None, "existing": None}
     )
-    if rule.blocks is not None:
+    if rule.blocks is not None and not rule.blocks.once:
         rule = rule.model_copy(update={"blocks": rule.blocks.model_copy(update={"last": None})})
     names = {header["column"]: header["name"] for header in headers}
     fields = jobs.shown_mapping(template, rule, Mapped([], [], [], names))
@@ -371,10 +371,11 @@ def applied(
     first = rule.first_row + shift if rule.first_row else None
     blocks = rule.blocks
     if blocks is not None:
+        kept = blocks.last if blocks.once else None
         title_row = blocks.title_row + shift if blocks.title_row else None
         blocks = Blocks.model_validate(
             blocks.model_dump()
-            | {"title_row": title_row, "last": last, "start": start or blocks.start}
+            | {"title_row": title_row, "last": last or kept, "start": start or blocks.start}
         )
     return rule.model_copy(
         update={

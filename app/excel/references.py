@@ -96,7 +96,7 @@ def loose(value: str) -> str:
     return _SEPARATORS.sub("-", text).strip("-")
 
 
-def _title(value: str) -> str:
+def title_key(value: str) -> str:
     return " ".join(value.split()).casefold()
 
 
@@ -120,7 +120,7 @@ class References:
             titles = self._titles.setdefault(reference, {})
             for entry in items:
                 if entry.label:
-                    titles.setdefault(_title(entry.label), []).append(entry)
+                    titles.setdefault(title_key(entry.label), []).append(entry)
         self._loose: dict[Reference, dict[str, list[Entry]]] = {}
         for reference, items in self._entries.items():
             index = self._loose.setdefault(reference, {})
@@ -135,6 +135,10 @@ class References:
         """The entry the backend would find for this name."""
         return self._exact[reference].get(key(name))
 
+    def titled(self, title: str) -> tuple[Entry, ...]:
+        """The projects of exactly this title."""
+        return tuple(self._titles["project"].get(title_key(title), []))
+
     def match(self, reference: Reference, value: str, months: tuple[str, ...] = ()) -> Match:
         """months: the billing months of the row, to choose between projects of one title."""
         if (entry := self.entry(reference, value)) is not None:
@@ -144,7 +148,7 @@ class References:
             return Match("auto", same[0].name)
         if same:
             return Match("ask", candidates=tuple(Candidate(e.name, e.label, 100) for e in same))
-        titled = self._titles[reference].get(_title(value), [])
+        titled = self._titles[reference].get(title_key(value), [])
         if len(titled) > 1 and months:
             covering = [e for e in titled if _covers(e, months)]
             titled = covering or titled

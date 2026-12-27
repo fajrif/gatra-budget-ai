@@ -55,6 +55,9 @@ async def settle(
             skipped = [*skipped, *left_out]
     elif template.kind == "projects":
         projects = (await backend.get("/api/projects", token, params={"all": "true"}))["projects"]
+        if (ask or mapping.existing) and any(rule.key == "no_sp2k" for rule in numbered):
+            rows, left_out = await _match_projects(backend, token, mapping, rows)
+            skipped = [*skipped, *left_out]
         taken = [p[key] for p in projects for key in ("no_sp2k", "no_perjanjian") if p.get(key)]
     return Settled(number(rows, taken), skipped)
 
@@ -118,6 +121,36 @@ async def _match(
             continue
         skipped.append(Skipped(row.number, reason, row.origin))
     return kept, skipped
+
+
+async def _match_projects(
+    backend: BackendClient, token: str, mapping: Mapping, rows: list[Row]
+) -> tuple[list[Row], list[Skipped]]:
+    """New projects whose title the system already has for some of the same months."""
+    references = await load_references(backend, token, ["project"])
+    found: dict[int, str] = {}
+    for row in rows:
+        title = row.values.get("judul_pekerjaan") or ""
+        start = (row.values.get("tanggal_mulai") or "")[:7]
+        end = (row.values.get("tanggal_selesai") or "")[:7]
+        for entry in references.titled(title):
+            if start and end and entry.months and entry.months[0] <= end:
+                if start <= entry.months[1]:
+                    found[row.number] = entry.name
+    if not found or mapping.existing == "new":
+        return rows, []
+    if mapping.existing != "skip":
+        raise MappingError(
+            f"{len(found)} dari {len(rows)} proyek sudah ada di sistem dengan judul dan masa "
+            "kontrak yang sama. Belum ada yang dipetakan. Berhenti di sini dan tanyakan ke user, "
+            "jangan memilih sendiri: dilewati (existing: skip) atau tetap dibuat proyek baru (new)."
+        )
+    skipped = [
+        Skipped(row.number, f"sudah ada di sistem: {found[row.number]}", row.origin)
+        for row in rows
+        if row.number in found
+    ]
+    return [row for row in rows if row.number not in found], skipped
 
 
 def _limit(key: str) -> int | None:

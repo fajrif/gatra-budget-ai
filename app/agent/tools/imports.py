@@ -33,6 +33,7 @@ from app.repositories import import_jobs, import_mappings
 
 MAX_GROUPS = 20  # problem groups in a summary
 MAX_LISTED = 10  # skipped rows, updated keys, auto-matched values in a summary
+MAX_TO_CHECK = 30  # cells of the file to look at, named to the model
 MAX_ORIGINS = 5  # places in a wide sheet named per problem group
 MAX_UNKNOWN = 30  # values per column the system does not know, in a summary
 CARD = (
@@ -168,6 +169,38 @@ def _origins(rows: list[int], origins: dict[int, str]) -> dict[str, Any]:
     return {"asal": shown} if shown else {}
 
 
+def _to_check(ctx: ToolContext, job: ImportJob, validation: Validation) -> dict[str, Any]:
+    """The values of the file the user has to look at, one line per cell, as a dataset for
+    show_table: which project, where in the sheet, and the amounts next to it."""
+    stored = {item["row"]: item for item in job.rows}
+    lines: list[dict[str, Any]] = []
+    for error in validation.errors:
+        item = stored.get(error.row)
+        if item is None or not jobs.in_the_file(error.field, error.message):
+            continue
+        values = item["values"]
+        lines.append(
+            {
+                "baris": error.row,
+                "asal": item.get("origin") or f"baris {error.row}",
+                "nama": values.get("no_sp2k") or values.get("judul_pekerjaan"),
+                "kolom": error.field,
+                "masalah": error.message,
+                "nilai": jobs.amount_of(values.get(jobs.AMOUNT[jobs.kind_of(job)])),
+                "nilai_penerimaan": jobs.amount_of(values.get("nilai_penerimaan")),
+            }
+        )
+    if not lines:
+        return {}
+    return {
+        "data_perlu_dicek": {
+            "dataset_id": ctx.save_dataset(lines),
+            "jumlah": len(lines),
+            "isi": lines[:MAX_TO_CHECK],
+        }
+    }
+
+
 def _problems(validation: Validation, origins: dict[int, str]) -> dict[str, Any]:
     """The problems grouped by column and message, the largest groups first; and the values
     the system does not know, once each (a file of new projects has dozens)."""
@@ -254,6 +287,8 @@ def _created(
     for index, (job, _) in enumerate(created):
         _show(ctx, job, show_mapping=show_mapping and index == 0)
     summaries = [summary(job, validation) for job, validation in created]
+    if len(created) == 1:  # one dataset per call: several jobs have their cards
+        summaries[0] |= _to_check(ctx, *created[0])
     if len(summaries) == 1:
         return summaries[0] | (extra or {}) | {"kartu": CARD}
     total = sum(item["baris"] for item in summaries)
@@ -280,7 +315,9 @@ APPLY_MAPPING = Tool(
     "baris itu), No SP2K-nya diisi otomatis. Sheet melebar (blok_berulang) dipetakan dengan "
     "blocks: satu baris per blok terisi, huruf kolom dari blok pertama, periode_tagihan dari "
     "block_title. Nilai yang bisa dihitung memakai date_from, if_filled, fallback dan format "
-    "dengan {urut}, jangan minta user mengubah filenya. Hasilnya job_id, "
+    "dengan {urut}, jangan minta user mengubah susunan filenya. Proyek juga "
+    "bisa dibuat dari sheet tagihan melebar: template projects dengan blocks.once untuk blok "
+    "satu tahun, judul dari kolom nama, nomor dengan {urut}. Hasilnya job_id, "
     "ringkasan dan masalah per kolom; user melihat kartu Hasil Mapping. "
     "Lebih dari 1000 baris dibagi menjadi beberapa job.\n"
     "Template (* = wajib):\n" + template_guide(),
@@ -454,7 +491,11 @@ async def patch_rows(ctx: ToolContext, args: PatchRowsInput) -> dict[str, Any]:
         raise ToolError(str(exc)) from None
     _show(ctx, job, show_mapping=False)
     changed = [f"baris {fix.row}: {fix.description}" for fix in fixes]
-    return summary(job, validation) | {"diperbaiki": changed, "kartu": CARD}
+    return (
+        summary(job, validation)
+        | _to_check(ctx, job, validation)
+        | {"diperbaiki": changed, "kartu": CARD}
+    )
 
 
 PATCH_ROWS = Tool(

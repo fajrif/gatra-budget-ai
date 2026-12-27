@@ -215,7 +215,9 @@ async def create_jobs(
         last = part[-1].number if index < len(parts) - 1 else None
         start = parts[index - 1][-1].number if index else 0
         skipped = [s for s in settled.skipped if start < s.row and (last is None or s.row < last)]
-        if mapping.blocks is not None:  # sheet rows and row numbers differ: all on the first
+        if (
+            mapping.blocks is not None and not mapping.blocks.once
+        ):  # sheet rows and row numbers differ: all on the first
             skipped = settled.skipped if index == 0 else []
         job = ImportJob(
             id=uuid.uuid4(),
@@ -591,6 +593,8 @@ def job_out(job: ImportJob) -> ImportJobOut:
         else issue
         for issue in report["issues"]
     ]
+    if origins:  # hundreds of rows may lack a project: what the user corrects comes first
+        issues.sort(key=lambda issue: not in_the_file(issue["field"], issue["message"]))
     dry_run = None
     if report["created"] is not None:
         dry_run = DryRunOut(
@@ -621,6 +625,16 @@ def job_out(job: ImportJob) -> ImportJobOut:
             "template": job.mapping.get("template"),
             "can_save_template": can_save_template(job),
         }
+    )
+
+
+def in_the_file(field: str, message: str) -> bool:
+    """Whether a problem is a value of the file itself to look at, not something the system
+    lacks (a project, a contract covering the month) or a value computed from another one."""
+    return not (
+        field in ("no_sp2k", "periode_tagihan")
+        or "tidak ditemukan" in message
+        or "tidak bisa dihitung" in message
     )
 
 
@@ -740,6 +754,9 @@ def shown_mapping(template: Template, mapping: Mapping, mapped: Mapped) -> list[
             else:
                 instead = f"“{other.constant}”"
             notes.append(f"bila kosong: {instead}")
+        if rule.contains:
+            words = [f"berisi {k} → {v}" for k, v in rule.contains.items()]
+            notes.append(", ".join(words))
         if rule.value_map:
             pairs = [f"{k} → {v or 'kosong'}" for k, v in list(rule.value_map.items())[:3]]
             more = len(rule.value_map) - len(pairs)
@@ -828,6 +845,12 @@ def _read(template: Template, mapping: Mapping, key: str, value: str) -> str | N
         return read(template.field(key), value.strip() or None, None, mapping)
     except BadValue as exc:
         raise JobError(f"{key}: {exc}") from None
+
+
+def amount_of(text: str | None) -> float | None:
+    """An amount as a number, for a table; None when empty or not one."""
+    value = _decimal(text)
+    return None if value is None else float(value)
 
 
 def _decimal(text: str | None) -> Decimal | None:

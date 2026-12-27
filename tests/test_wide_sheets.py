@@ -1,6 +1,7 @@
 """Wide sheets: a row per project and the same columns again for every month."""
 
 import io
+import json
 from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
@@ -185,11 +186,11 @@ def test_every_filled_block_becomes_a_row() -> None:
         + (None, None, "Tagihan Februari 2026"),
     ]
     assert [(row.number, row.origin) for row in rows][:2] == [
-        (2, "baris 3, Desember 2025"),
-        (3, "baris 3, Januari 2026"),
+        (2, "baris 3, Desember 2025 (kolom C-F)"),
+        (3, "baris 3, Januari 2026 (kolom G-J)"),
     ]
     assert [(s.row, s.reason) for s in mapped.skipped] == [
-        (6, "baris total; baris 7-7 tidak dibaca"),
+        (6, "baris total; baris 7-7 di bawahnya tidak dibaca"),
         (5, "semua blok kosong"),
     ]
 
@@ -200,12 +201,15 @@ def test_only_some_blocks_with_the_letters_of_the_first() -> None:
     assert [row.values["periode_tagihan"] for row in rows] == ["2026-01", "2026-01"]
 
 
-def test_notes_under_the_total_are_never_read_unasked() -> None:
-    with pytest.raises(MappingError, match="di bawah baris total"):
-        apply(wide(), INVOICES, mapping(stop_at_total=None))
-    assert len(apply(wide(notes=False), INVOICES, mapping(stop_at_total=None)).rows) == 5
-    # Read on when the data does continue: then the log is a row, as the user said.
+def test_notes_under_the_total_are_not_read() -> None:
+    assert len(apply(wide(), INVOICES, mapping(stop_at_total=None)).rows) == 5
+    # Read on when the data does continue: then the log is a row, as the mapping said.
     assert len(apply(wide(), INVOICES, mapping(stop_at_total=False)).rows) == 6
+    sheet = wide()
+    sheet.rows.append(["Total", None, 1])  # subtotals of groups, perhaps
+    with pytest.raises(MappingError, match="beberapa baris total"):
+        apply(sheet, INVOICES, mapping(stop_at_total=None))
+    assert len(apply(sheet, INVOICES, mapping(stop_at_total=True)).rows) == 5
 
 
 def test_an_amount_merged_over_two_projects_is_counted_once() -> None:
@@ -213,9 +217,9 @@ def test_an_amount_merged_over_two_projects_is_counted_once() -> None:
     sheet.merged.extend(((2, col), (3, col)) for col in range(2, 6))  # C3:C4 to F3:F4
     mapped = apply(sheet, INVOICES, mapping())
     assert [r.origin for r in mapped.rows if r.values["periode_tagihan"] == "2025-12"] == [
-        "baris 3, Desember 2025"
+        "baris 3, Desember 2025 (kolom C-F)"
     ]
-    assert ("baris 4, Desember 2025", 4) in [(s.origin, s.row) for s in mapped.skipped]
+    assert ("baris 4, Desember 2025 (kolom C-F)", 4) in [(s.origin, s.row) for s in mapped.skipped]
     # Only the date is shared: it belongs to both.
     sheet = wide()
     sheet.merged.append(((2, 9), (3, 9)))  # J3:J4
@@ -396,15 +400,15 @@ async def test_a_problem_says_where_it_is_in_the_sheet(
     fake_backend.reply("/api/projects", {"projects": [project("SP-1", "EOS Klaten")]})
     result = await run(ctx, "apply_mapping", file_id=file_id, template="invoices", **WIDE)
     assert result["masalah"][0]["asal"] == [
-        "baris 4, Januari 2026",
-        "baris 4, Perkiraan Tagihan Februari 2026",
+        "baris 4, Januari 2026 (kolom G-J)",
+        "baris 4, Perkiraan Tagihan Februari 2026 (kolom K-N)",
     ]
     issue = ctx.take_parts()[0]["job"]["issues"][0]
-    assert issue["message"].endswith("(asal: baris 4, Januari 2026)")
+    assert issue["message"].endswith("(asal: baris 4, Januari 2026 (kolom G-J))")
     # Correcting a cell keeps the origin of every row.
     patch = {"row": issue["row"], "field": "no_sp2k", "value": "SP-1"}
     result = await run(ctx, "patch_rows", job_id=result["job_id"], patches=[patch])
-    assert result["masalah"][0]["asal"] == ["baris 4, Perkiraan Tagihan Februari 2026"]
+    assert result["masalah"][0]["asal"] == ["baris 4, Perkiraan Tagihan Februari 2026 (kolom K-N)"]
 
 
 EXISTING = [
@@ -424,9 +428,10 @@ async def test_invoices_already_in_the_system_are_the_users_choice(
     result = await run(ctx, "apply_mapping", **arguments, existing="skip")
     assert result["baris"] == 3
     assert "dilewati_per_alasan" not in result  # few enough to be listed
-    assert {"baris": "baris 3, Desember 2025", "alasan": "sudah ada di sistem: INV-LAMA"} in (
-        result["dilewati"]
-    )
+    assert {
+        "baris": "baris 3, Desember 2025 (kolom C-F)",
+        "alasan": "sudah ada di sistem: INV-LAMA",
+    } in (result["dilewati"])
     assert (await run(ctx, "apply_mapping", **arguments, existing="new"))["baris"] == 5
 
 
@@ -445,6 +450,79 @@ async def test_an_update_keeps_what_the_file_does_not_say(
     )
     sent = [r for r in fake_backend.requests if r.url.path == "/api/invoices/import"][-1]
     assert b'"manajemen_fee":"250000"' in sent.content.replace(b" ", b"")
+
+
+PROJECT_FIELDS: list[dict[str, Any]] = [
+    {"key": "no_sp2k", "format": "SP2K-ICON-2026-{urut}"},
+    {"key": "judul_pekerjaan", "column": "A"},
+    {"key": "tanggal_mulai", "constant": "2026-01-01"},
+    {"key": "tanggal_selesai", "constant": "2026-12-31"},
+    {"key": "nilai_pekerjaan", "constant": "100000000"},
+    {
+        "key": "contract_type",
+        "column": "A",
+        "contains": {"klaten": "EOS", "SDM": "TAD"},
+        "fallback": {"constant": "Project"},
+    },
+]
+
+
+async def test_projects_are_made_from_the_blocks_of_a_year(
+    ctx: ToolContext, file_id: str, fake_backend: FakeBackend
+) -> None:
+    kinds = [{"name": "EOS"}, {"name": "TAD"}, {"name": "Project"}]
+    fake_backend.reply("/api/contract-types", {"contract_types": kinds})
+    fake_backend.reply("/api/clients", {"clients": []})
+    fake_backend.reply("/api/project-groups", {"project_groups": []})
+    fake_backend.reply("/api/projects/import", dry_run(2))
+    old = project("SP2K-ICON-2026-004", "eos klaten") | {"tanggal_selesai": "2025-12-31"}
+    fake_backend.reply("/api/projects", {"projects": [old]})
+    arguments = WIDE | {"file_id": file_id, "template": "projects", "fields": PROJECT_FIELDS}
+    arguments["blocks"] = {"first": "C", "width": 4, "start": "G", "once": True}
+
+    result = await run(ctx, "apply_mapping", **arguments)
+    assert (result["baris"], result["siap"]) == (2, 2)
+    sent = [r for r in fake_backend.requests if r.url.path == "/api/projects/import"][-1]
+    rows = json.loads(sent.content)["rows"]
+    keys = ("row", "no_sp2k", "judul_pekerjaan", "contract_type")
+    assert [tuple(row[key] for key in keys) for row in rows] == [
+        (3, "SP2K-ICON-2026-005", "EOS Klaten", "EOS"),
+        (4, "SP2K-ICON-2026-006", "EOS Bali", "Project"),
+    ]
+    # Only the projects billed in the chosen months: none but the first in December 2025.
+    december = arguments | {"blocks": arguments["blocks"] | {"start": "C", "last": "C"}}
+    assert (await run(ctx, "apply_mapping", **december))["baris"] == 1
+
+    # The same title with a contract over the same months is the user's choice.
+    fake_backend.reply("/api/projects", {"projects": [project("SP-9", "EOS Klaten")]})
+    with pytest.raises(ToolError, match="1 dari 2 proyek sudah ada"):
+        await run(ctx, "apply_mapping", **arguments)
+    assert (await run(ctx, "apply_mapping", **arguments, existing="skip"))["baris"] == 1
+    assert (await run(ctx, "apply_mapping", **arguments, existing="new"))["baris"] == 2
+
+
+async def test_values_to_correct_are_listed_apart_from_missing_projects(
+    ctx: ToolContext, file_id: str, fake_backend: FakeBackend
+) -> None:
+    fake_backend.reply("/api/projects", {"projects": [project("SP-2", "EOS Bali")]})
+    fields = [f for f in FIELDS if f["key"] != "jenis_potongan"]
+    arguments = WIDE | {"file_id": file_id, "template": "invoices", "fields": fields}
+    result = await run(ctx, "apply_mapping", **arguments)
+    assert result["perlu_diperbaiki"] == 3
+    listed = result["data_perlu_dicek"]
+    assert listed["isi"] == [
+        {
+            "baris": 3,
+            "asal": "baris 3, Januari 2026 (kolom G-J)",
+            "nama": "EOS Klaten",
+            "kolom": "jenis_potongan",
+            "masalah": "wajib diisi bila nilai_penerimaan lebih kecil dari nilai",
+            "nilai": 7_000_000.0,
+            "nilai_penerimaan": 6_900_000.0,
+        }
+    ]
+    assert ctx.datasets[listed["dataset_id"]] == listed["isi"]
+    assert ctx.take_parts()[0]["job"]["issues"][0]["field"] == "jenis_potongan"
 
 
 # --- as a saved template ----------------------------------------------------------------------
