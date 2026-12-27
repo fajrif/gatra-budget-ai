@@ -473,7 +473,7 @@ async def test_projects_are_made_from_the_blocks_of_a_year(
     kinds = [{"name": "EOS"}, {"name": "TAD"}, {"name": "Project"}]
     fake_backend.reply("/api/contract-types", {"contract_types": kinds})
     fake_backend.reply("/api/clients", {"clients": []})
-    fake_backend.reply("/api/project-groups", {"project_groups": []})
+    fake_backend.reply("/api/project-groups", {"project_groups": None})  # as sent when empty
     fake_backend.reply("/api/projects/import", dry_run(2))
     old = project("SP2K-ICON-2026-004", "eos klaten") | {"tanggal_selesai": "2025-12-31"}
     fake_backend.reply("/api/projects", {"projects": [old]})

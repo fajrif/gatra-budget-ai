@@ -207,7 +207,7 @@ async def _load(backend: BackendClient, token: str, reference: Reference) -> lis
             label=item.get(source.label) if source.label else None,
             months=_contract(item) if reference == "project" else None,
         )
-        for item in data[source.key]
+        for item in data[source.key] or []  # an empty list may arrive as null
     ]
 
 

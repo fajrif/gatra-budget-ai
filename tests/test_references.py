@@ -131,3 +131,13 @@ async def test_only_the_master_data_needed_is_loaded_with_the_users_token(
         "SP2K-001", "Pengadaan TAD 1", ("2026-10", "2026-11")
     )
     assert references.entry("deduction_type", "denda") == Entry("Denda")
+
+
+async def test_an_empty_list_may_arrive_as_null(fake_backend: FakeBackend) -> None:
+    # The backend sent null for project groups while none existed.
+    fake_backend.reply("/api/project-groups", {"project_groups": None, "pagination": {}})
+    async with fake_backend.client() as http:
+        references = await load_references(BackendClient(http), "token-budi", ["project_group"])
+
+    assert references.entries("project_group") == ()
+    assert references.match("project_group", "TAD Sumbar").status == "missing"

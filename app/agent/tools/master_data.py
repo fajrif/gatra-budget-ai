@@ -27,7 +27,7 @@ async def list_project_groups(ctx: ToolContext, args: ListProjectGroupsInput) ->
             "jumlah_proyek": group.get("project_count", 0),
             "total_nilai": group.get("total_nilai", 0),
         }
-        for group in data["project_groups"]
+        for group in data["project_groups"] or []  # an empty list may arrive as null
     ]
     return {
         "dataset_id": ctx.save_dataset(rows),
