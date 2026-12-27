@@ -6,6 +6,7 @@ computed here in Python, so the model never has to add numbers up itself.
 """
 
 import json
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -21,11 +22,20 @@ from app.db.readonly import ReadOnlyDB
 from app.excel.templates import ImportKind
 from app.files.attached import AttachedFiles
 
+logger = logging.getLogger(__name__)
+
+MAX_LOGGED_REASON = 200
+
 ToolStatus = Literal["done", "error", "forbidden"]
 
 
 class ToolError(Exception):
-    """A tool cannot do what was asked; the message tells the model why."""
+    """A tool cannot do what was asked; the message tells the model why. log: what the log says
+    instead, when the message may quote the query."""
+
+    def __init__(self, message: str, log: str | None = None) -> None:
+        super().__init__(message)
+        self.log = log or message
 
 
 @dataclass
@@ -84,22 +94,40 @@ async def run_tool(
     """Answer one tool call. A failure becomes an is_error result: the model reads it and can
     try again or explain, and the turn goes on."""
     if tool is None:
+        _log_failure(ctx, call.name, "error", "tool tidak ada")
         return _error(call.id, f"Tool {call.name} tidak ada"), "error"
     ctx.call_id = call.id
     try:
         args = tool.input_model.model_validate(call.input)
     except ValidationError as exc:
         problems = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())
+        _log_failure(ctx, call.name, "error", f"Input tidak valid: {problems}")
         return _error(call.id, f"Input tidak valid: {problems}"), "error"
     try:
         result = await tool.handler(ctx, args)
     except ToolError as exc:
+        _log_failure(ctx, call.name, "error", exc.log)
         return _error(call.id, str(exc)), "error"
     except BackendError as exc:
         status: ToolStatus = "forbidden" if exc.status_code == 403 else "error"
-        return _error(call.id, f"Backend menolak ({exc.status_code}): {exc.message}"), status
+        reason = f"Backend menolak ({exc.status_code}): {exc.message}"
+        _log_failure(ctx, call.name, status, reason)
+        return _error(call.id, reason), status
     content = json.dumps(result, ensure_ascii=False)
     return {"type": "tool_result", "tool_use_id": call.id, "content": content}, "done"
+
+
+def _log_failure(ctx: ToolContext, tool: str, status: ToolStatus, reason: str) -> None:
+    """One JSON line per failed call: which tool and why. Never its input."""
+    logger.warning(
+        "tool failed",
+        extra={
+            "tool": tool,
+            "status": status,
+            "reason": reason[:MAX_LOGGED_REASON],
+            "conversation_id": str(ctx.conversation_id) if ctx.conversation_id else None,
+        },
+    )
 
 
 def _error(tool_use_id: str, message: str) -> BetaToolResultBlockParam:

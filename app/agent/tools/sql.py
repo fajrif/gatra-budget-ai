@@ -19,6 +19,22 @@ from app.agent.tools.registry import Tool, ToolContext, ToolError
 from app.agent.tools.sql_guard import MAX_SQL_ROWS, UnsafeQuery, guard_select
 from app.db.readonly import ReadOnlyDB
 
+# Named in run_sql's description, so that the model does not guess them (it once wrote
+# invoices_view). A migration that adds a view adds it here; test_readonly_db.py compares.
+VIEW_NAMES = (
+    "clients",
+    "contract_types",
+    "cost_operations",
+    "cost_types",
+    "deduction_types",
+    "invoice_deductions",
+    "invoices",
+    "operational_cost_types",
+    "project_groups",
+    "projects",
+    "transactions",
+)
+
 
 def _db(ctx: ToolContext) -> ReadOnlyDB:
     if not ctx.user.is_admin:  # never offered to them; checked here too
@@ -65,14 +81,18 @@ async def run_sql(ctx: ToolContext, args: RunSqlInput) -> dict[str, Any]:
         sql = guard_select(args.query, (await db.views()).keys())
         columns, rows = await db.select(sql, max_rows=MAX_SQL_ROWS + 1)
     except UnsafeQuery as exc:
-        raise ToolError(f"Query ditolak: {exc}") from exc
+        raise ToolError(f"Query ditolak: {exc}", log=f"Query ditolak: {exc.log}") from exc
     except psycopg.errors.QueryCanceled as exc:
         seconds = db.timeout_ms / 1000
         raise ToolError(
             f"Query dihentikan: lebih dari {seconds:g} detik. Sederhanakan atau persempit."
         ) from exc
     except psycopg.Error as exc:
-        raise ToolError(f"Database menolak query: {_message(exc)}") from exc
+        # PostgreSQL may quote a value of the query: the log gets the kind of error only.
+        kind = type(exc).__name__
+        raise ToolError(
+            f"Database menolak query: {_message(exc)}", log=f"Database menolak query: {kind}"
+        ) from exc
     except DBAPIError as exc:  # no connection from the pool
         raise ToolError("Database tidak terjangkau") from exc
 
@@ -92,7 +112,8 @@ async def run_sql(ctx: ToolContext, args: RunSqlInput) -> dict[str, Any]:
 
 RUN_SQL = Tool(
     name="run_sql",
-    description="Jalankan satu query SELECT (PostgreSQL) atas view dari describe_views. Pakai "
+    description="Jalankan satu query SELECT (PostgreSQL). View yang ada, dengan nama persis: "
+    f"{', '.join(VIEW_NAMES)}. Kolomnya dari describe_views: panggil dulu bila belum. Pakai "
     "hanya bila tool lain tidak bisa menjawab, misalnya pertanyaan yang menggabungkan beberapa "
     "data atau butuh filter yang tidak ada di tool lain. Hanya membaca: satu SELECT (boleh WITH, "
     "JOIN, UNION, GROUP BY), tanpa fungsi sistem. Hitung total dan kelompok di query (SUM, "

@@ -9,7 +9,7 @@ import psycopg
 import pytest
 
 from app.agent.tools.registry import ToolContext, ToolError
-from app.agent.tools.sql import RunSqlInput, run_sql
+from app.agent.tools.sql import VIEW_NAMES, RunSqlInput, run_sql
 from app.clients.backend import BackendClient
 from app.core.config import Settings
 from app.core.security import CurrentUser
@@ -39,7 +39,7 @@ async def ctx(readonly: ReadOnlyDB, fake_backend: FakeBackend) -> AsyncIterator[
 async def test_the_views_are_the_ones_of_ai_ro(readonly: ReadOnlyDB) -> None:
     views = await readonly.views()
 
-    assert {"projects", "transactions", "cost_operations", "invoices"} <= views.keys()
+    assert sorted(views) == sorted(VIEW_NAMES)  # the names run_sql's description gives
     assert views["invoices"].columns["periode_tagihan"] == "character varying(7)[]"
     assert "users" not in views
 
@@ -71,8 +71,9 @@ async def test_values_come_back_as_json(ctx: ToolContext) -> None:
 
 
 async def test_postgres_says_what_is_wrong_with_a_query(ctx: ToolContext) -> None:
-    with pytest.raises(ToolError, match='column "tidak_ada" does not exist'):
+    with pytest.raises(ToolError, match='column "tidak_ada" does not exist') as refused:
         await run_sql(ctx, RunSqlInput(query="SELECT tidak_ada FROM invoices"))
+    assert refused.value.log == "Database menolak query: UndefinedColumn"
 
 
 async def test_a_slow_query_is_stopped(ctx: ToolContext) -> None:

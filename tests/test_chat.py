@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
@@ -440,6 +441,29 @@ async def test_a_refused_query_never_reaches_the_database(
     assert result["is_error"] is True
     assert result["content"].startswith("Query ditolak")
     assert fake_readonly.queries == []
+
+
+async def test_a_guessed_view_name_is_answered_with_the_real_ones_and_logged(
+    api: httpx2.AsyncClient, fake_claude: FakeClaude, caplog: pytest.LogCaptureFixture
+) -> None:
+    query = "SELECT no_invoice FROM invoices_view WHERE no_invoice = 'INV-RAHASIA'"
+    fake_claude.call_tool("run_sql", {"query": query})
+    fake_claude.call_tool("run_sql", {"query": "SELECT 'INV-RAHASIA FROM invoices"})
+    fake_claude.answer("Maaf.")
+    conversation_id = await new_conversation(api)
+
+    with caplog.at_level(logging.WARNING, logger="app.agent.tools.registry"):
+        await api.post(f"{URL}/{conversation_id}/chat", json={"message": "SQL"}, headers=ADMIN)
+
+    result = fake_claude.body(1)["messages"][-1]["content"][0]
+    reason = "Query ditolak: invoices_view tidak bisa dibaca. View yang ada: invoices"
+    assert result["content"].startswith(reason)
+    guessed, unreadable = [r.__dict__ for r in caplog.records if r.getMessage() == "tool failed"]
+    assert (guessed["tool"], guessed["status"]) == ("run_sql", "error")
+    assert guessed["conversation_id"] == conversation_id
+    assert guessed["reason"].startswith(reason)
+    assert unreadable["reason"] == "Query ditolak: SQL tidak bisa dibaca"
+    assert "RAHASIA" not in str(guessed) + str(unreadable)
 
 
 async def test_a_user_cannot_call_run_sql_by_its_name(
