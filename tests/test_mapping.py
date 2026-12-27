@@ -191,7 +191,7 @@ def test_a_rule_must_fit_its_column() -> None:
 
 
 def test_a_field_takes_exactly_one_source() -> None:
-    with pytest.raises(ValidationError, match="isi tepat satu dari column, format atau constant"):
+    with pytest.raises(ValidationError, match="isi tepat satu dari column, format, constant"):
         FieldRule(key="no_sp2k", column="B", constant="SP2K-001")
     with pytest.raises(ValidationError, match="isi tepat satu"):
         FieldRule(key="no_sp2k")

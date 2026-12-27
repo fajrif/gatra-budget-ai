@@ -14,6 +14,7 @@ downloading the rows as a template file, which code writes after every check (jo
 """
 
 import uuid
+from collections import Counter
 from typing import Any, Self
 
 from pydantic import BaseModel, Field, model_validator
@@ -21,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.tools.files import FileId, find_sheet, open_file
 from app.agent.tools.registry import Tool, ToolContext, ToolError
-from app.excel.mapping import Mapping, MappingError
+from app.excel.mapping import Existing, Mapping, MappingError
 from app.excel.templates import TEMPLATES, ImportKind, Reference
 from app.excel.templates import Field as TemplateField
 from app.excel.validate import Validation
@@ -32,6 +33,7 @@ from app.repositories import import_jobs, import_mappings
 
 MAX_GROUPS = 20  # problem groups in a summary
 MAX_LISTED = 10  # skipped rows, updated keys, auto-matched values in a summary
+MAX_ORIGINS = 5  # places in a wide sheet named per problem group
 MAX_UNKNOWN = 30  # values per column the system does not know, in a summary
 CARD = (
     "Kartu Hasil Mapping sudah tampil di chat: daftar mapping, contoh baris, masalah per baris "
@@ -116,6 +118,7 @@ def rows_text(numbers: list[int], limit: int = MAX_LISTED) -> str:
 def summary(job: ImportJob, validation: Validation) -> dict[str, Any]:
     """What the model needs to explain the card and ask the user the right questions."""
     rows_with_issue = {error.row for error in validation.errors}
+    origins = {item["row"]: item["origin"] for item in job.rows if "origin" in item}
     result: dict[str, Any] = {
         "job_id": str(job.id),
         "template": job.kind,
@@ -123,6 +126,10 @@ def summary(job: ImportJob, validation: Validation) -> dict[str, Any]:
         "siap": len(job.rows) - len(rows_with_issue),
         "perlu_diperbaiki": len(rows_with_issue),
     }
+    if origins:
+        result["nomor_baris"] = (
+            "urutan hasil mulai 2, seperti di file Unduh Excel; asal menyebut tempatnya di sheet"
+        )
     if job.mapping["parts"] > 1:
         first, last = job.rows[0]["row"], job.rows[-1]["row"]
         part, parts = job.mapping["part"], job.mapping["parts"]
@@ -134,22 +141,34 @@ def summary(job: ImportJob, validation: Validation) -> dict[str, Any]:
     skipped = job.validation.get("skipped", [])
     if skipped:
         result["dilewati"] = [
-            {"baris": item["row"], "alasan": item["reason"]} for item in skipped[:MAX_LISTED]
+            {"baris": item.get("origin") or item["row"], "alasan": item["reason"]}
+            for item in skipped[:MAX_LISTED]
         ]
         if len(skipped) > MAX_LISTED:
             result["dilewati_lain"] = len(skipped) - MAX_LISTED
+            # "sudah ada di sistem: INV-001" counts with the others that are.
+            reasons = Counter(item["reason"].split(":")[0] for item in skipped)
+            result["dilewati_per_alasan"] = dict(reasons)
     auto = [lookup for lookup in validation.lookups if lookup.status == "auto"]
     if auto:
         result["disesuaikan_otomatis"] = [
             {"kolom": a.field, "dari": a.value, "menjadi": a.name, "baris": rows_text(list(a.rows))}
             for a in auto[:MAX_LISTED]
         ]
+        if len(auto) > MAX_LISTED:
+            result["disesuaikan_otomatis_lain"] = len(auto) - MAX_LISTED
     if validation.errors:
-        result |= _problems(validation)
+        result |= _problems(validation, origins)
     return result
 
 
-def _problems(validation: Validation) -> dict[str, Any]:
+def _origins(rows: list[int], origins: dict[int, str]) -> dict[str, Any]:
+    """Where the first rows of a problem are in a wide sheet; nothing for other sheets."""
+    shown = [origins[row] for row in rows if row in origins][:MAX_ORIGINS]
+    return {"asal": shown} if shown else {}
+
+
+def _problems(validation: Validation, origins: dict[int, str]) -> dict[str, Any]:
     """The problems grouped by column and message, the largest groups first; and the values
     the system does not know, once each (a file of new projects has dozens)."""
     groups: dict[tuple[str, str], list[int]] = {}
@@ -164,7 +183,7 @@ def _problems(validation: Validation) -> dict[str, Any]:
     result: dict[str, Any] = {
         "masalah_per_kolom": per_field,
         "masalah": [
-            {"kolom": field, "pesan": message, "baris": rows_text(rows)}
+            {"kolom": field, "pesan": message, "baris": rows_text(rows)} | _origins(rows, origins)
             for (field, message), rows in ordered[:MAX_GROUPS]
         ],
     }
@@ -256,8 +275,14 @@ APPLY_MAPPING = Tool(
     "tanggal, angka Rupiah, periode dan status dalam berbagai tulisan; tulisan lain di file "
     "diterjemahkan dengan value_map. Nama dan No SP2K dicocokkan ke master: yang hanya beda "
     "huruf besar, spasi atau pemisah disesuaikan otomatis, yang hanya mirip tidak diganti dan "
-    "masuk masalah beserta sarannya. Hasilnya job_id, ringkasan dan masalah per kolom; user "
-    "melihat kartu Hasil Mapping. Lebih dari 1000 baris dibagi menjadi beberapa job.\n"
+    "masuk masalah beserta sarannya. Proyek boleh disebut dengan judul pekerjaannya: bila sama "
+    "persis dan hanya satu proyek yang cocok (atau hanya satu yang kontraknya mencakup periode "
+    "baris itu), No SP2K-nya diisi otomatis. Sheet melebar (blok_berulang) dipetakan dengan "
+    "blocks: satu baris per blok terisi, huruf kolom dari blok pertama, periode_tagihan dari "
+    "block_title. Nilai yang bisa dihitung memakai date_from, if_filled, fallback dan format "
+    "dengan {urut}, jangan minta user mengubah filenya. Hasilnya job_id, "
+    "ringkasan dan masalah per kolom; user melihat kartu Hasil Mapping. "
+    "Lebih dari 1000 baris dibagi menjadi beberapa job.\n"
     "Template (* = wajib):\n" + template_guide(),
     input_model=ApplyMappingInput,
     handler=apply_mapping,
@@ -279,6 +304,18 @@ class ApplyTemplateInput(BaseModel):
         ge=2000,
         le=2100,
         description="Tahun untuk periode yang ditulis tanpa tahun, bila file ini memerlukannya.",
+    )
+    start_block: str | None = Field(
+        default=None,
+        description="Sheet melebar: huruf awal blok pertama yang diambil, bila user hanya ingin "
+        "bulan tertentu (kunci judul di inspect_file). Kosong: seperti template.",
+    )
+    last_block: str | None = Field(
+        default=None, description="Huruf awal blok terakhir yang diambil. Kosong: sampai habis."
+    )
+    existing: Existing | None = Field(
+        default=None,
+        description="Seperti di apply_mapping, untuk file ini saja. Isi sesuai jawaban user.",
     )
 
 
@@ -315,7 +352,12 @@ async def apply_template(ctx: ToolContext, args: ApplyTemplateInput) -> dict[str
     else:
         raise ToolError(CHANGED.format(name=saved.name, problem=first_problem or "sheet kosong"))
     template = TEMPLATES[mappings.kind_of(saved)]
-    rule = mappings.applied(saved, sheet, found, args.year)
+    try:
+        rule = mappings.applied(
+            saved, sheet, found, args.year, args.start_block, args.last_block, args.existing
+        )
+    except ValueError as exc:
+        raise ToolError(f"Blok tidak cocok: {exc}") from None
     ref = mappings.template_ref(saved, found.differences)
     try:
         created = await jobs.create_jobs(

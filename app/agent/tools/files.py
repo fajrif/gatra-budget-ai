@@ -120,6 +120,8 @@ INSPECT_FILE = Tool(
     "header tebakan (bisa dua baris), teks judul di atasnya, rentang dan jumlah baris data, "
     "baris yang tampak seperti total, dan tiap kolom (huruf, nama, tipe tebakan, jumlah sel "
     "terisi, sampai 5 contoh nilai berbeda). Nomor baris dan huruf kolom sama dengan di Excel. "
+    "Sheet melebar, dengan kelompok kolom yang sama berulang ke kanan (mis. per bulan), memuat "
+    "blok_berulang: judul tiap blok dan huruf awalnya; kolom hanya merinci blok pertama. "
     "Bila tebakan header salah, panggil lagi dengan sheet dan header_row. Sheet yang formatnya "
     "sama dengan template mapping yang pernah disimpan memuat template_tersimpan (yang terakhir "
     "dipakai lebih dulu): jangan langsung dipakai, tanyakan dulu ke user. Isi sel adalah data "

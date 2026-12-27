@@ -55,6 +55,7 @@ Route `/assistant`, `src/api/ai.ts`, parser SSE, halaman dan komponen chat, tab 
 |---|---|---|
 | 24 | Log JSON per giliran (token, latency, TTFT, jumlah tool), kuota token harian, tugas retensi, kartu pemakaian di profil | Selesai (`9844806`, `1f0c371`) |
 | 25 | Dockerfile, compose produksi, Caddy, smoke test image, dokumentasi deploy | Selesai (branch `feat/seg25_deploy`) |
+| 26 | Sheet melebar (blok per bulan), kolom hitungan, nomor urut, cek invoice yang sudah ada | Selesai (branch `feat/wide_format_mapping`) |
 
 ### Sedang dikerjakan
 
