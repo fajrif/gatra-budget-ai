@@ -13,7 +13,7 @@ The frontend page is `/assistant` in `gatra-budget-frontend`. The design is in `
 
 ### Status
 
-The service is built in phases. Fase 0 is done: design, backend prerequisites (`?dry_run=true` on the import endpoints, `?month=` on transactions, migration `029_create_ai_readonly_views.sql`) and this file. The dependencies in `pyproject.toml` are switched to the Anthropic stack, but `app/` holds only the health endpoint (and empty packages) until Fase 1. Next: Fase 1 foundation (config, auth, AI DB + Alembic, backend client, agent loop, Docker/compose/Caddy), Fase 2 chat tools, Fase 3 Excel pipeline, Fase 4 frontend, Fase 5 docs and observability. Update this section as phases land.
+All planned phases are done (Segmen 0 to 25; per-segment status and commits in `README.md`, "Roadmap"): Fase 0 design and backend prerequisites, Fase 1 foundation (config, auth, AI DB + Alembic, backend client, chat SSE), Fase 2 chat tools, Fase 3 Excel pipeline and template mappings, Fase 4 frontend (`/assistant`, Template Mapping page), Fase 5 observability (logging, quota, retention, usage on the profile page) and deployment (Dockerfile, compose services `ai-migrate`/`ai`, Caddy `/ai/*`). New work is planned as new segments; update this section when it lands.
 
 **Work phase by phase.** Finish only the current phase, then stop and report what was done and verified. Do not start the next phase until the user has reviewed the result (including the Pencil design before any frontend code) and explicitly approved continuing. See "Working Agreement" in the root `CLAUDE.md`.
 
@@ -31,7 +31,7 @@ uv run alembic revision --autogenerate -m "..."    # new migration (review it be
 
 Local development is native, like the backend and frontend: the Homebrew PostgreSQL on `localhost:5432` (PG 18 locally, PG 17 in production). Docker is only for an optional smoke test of the image before a deploy.
 
-## Architecture (target)
+## Architecture
 
 ```
 Browser (SPA) --/api/*--> Caddy --> backend (Go Fiber :8080)
@@ -43,19 +43,24 @@ Browser (SPA) --/api/*--> Caddy --> backend (Go Fiber :8080)
 
 Both databases live in the same Postgres container `db` in production.
 
-Planned layout:
+Layout:
 
 ```
 alembic.ini, migrations/            Alembic (async template), owns gatra_budget_ai only
-app/main.py                         lifespan, routers under /ai, GET /ai/health
-app/core/                           config (pydantic-settings), logging (JSON), security (PyJWT)
-app/db/                             SQLAlchemy 2 async models, engines, repositories
+app/main.py                         app, request id middleware, routers under /ai, GET /ai/health
+app/retention.py                    retention sweep (lifespan task and `python -m app.retention`)
+app/core/                           config (pydantic-settings), JSON logging, request id, WIB clock, errors, JWT
+app/db/                             async engines and sessions, read-only engine (readonly.py)
+app/models/, app/repositories/      SQLAlchemy 2 models and their queries
 app/clients/backend.py              httpx client to the Go backend, token passthrough
-app/llm/client.py                   AsyncAnthropic singleton and request builder
-app/agent/                          loop (streaming tool loop + SSE), prompts, tools/
-app/excel/                          templates, read, normalize, references, validate, write
-app/api/                            conversations, chat (SSE), files, import_jobs
+app/llm/                            AsyncAnthropic dependency, token usage, daily quota
+app/agent/                          chat turn (streaming tool loop + SSE), prompts, sample mapping, tools/
+app/excel/                          read, inspect, templates, normalize, references, validate, mapping, writer
+app/imports/                        import jobs, card fixes, template mappings
+app/files/                          storage, upload, attached files
+app/api/                            me, conversations, chat (SSE), files, import_jobs, import_mappings
 scripts/setup_ai_db.sql             one-time roles + database setup (superuser)
+Dockerfile, .dockerignore           production image (see Deployment)
 ```
 
 ## Two Databases: Know Which One You Touch
@@ -126,7 +131,7 @@ The backend import endpoints accept `?dry_run=true`: rows are validated and writ
 - Logs are JSON lines on stdout (`app/core/logging.py`). Every HTTP request has an id (`app/core/request_id.py`, a pure ASGI middleware so SSE streams pass through): an incoming `X-Request-ID` is kept when it is plain (letters, digits, `._-`, at most 64), else a new one is made. It goes back as `X-Request-ID` and into every log line written during the request.
 - Each chat turn writes one line `chat turn` (`_log_turn` in `app/agent/chat.py`): `conversation_id`, `user_id`, `model`, `effort`, `status` (`complete`/`error`/`stopped`), `stop_reason`, `tool_calls`, `requests` (model responses), `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens`, `latency_ms`, `ttft_ms` (until the first text or tool chip) and `anthropic_request_ids`. A Template Mapping upload writes `sample mapping` (`app/agent/sample.py`). Never log message text, file contents or the token.
 - Daily token quota (`app/llm/quota.py`, `AI_DAILY_TOKEN_LIMIT`, default 1,000,000, 0 = no limit). Table `token_usage` (migration 0005) holds one row per user per WIB day. Every response of a chat turn is added in `_save_turn` (same transaction as the messages), and every response of a sample mapping, a failed one too, in a session of its own. The quota counts input + cache writes + output; cache reads are recorded but not counted. It is checked when a turn or a sample starts (429 `{"error": ...}`, shown by the frontend as is); a turn that started under the limit finishes. `GET /ai/v1/me/usage` gives the user their own last 30 days, today's total, the limit and the retention periods, for the frontend profile page (card "Pemakaian AI Assistant"). It is not read from `messages.usage`: deleting a conversation must not reset it, and samples store no messages. A new conversation's first response writes the system prompt and tools to the cache (about 13k tokens with Haiku), so that is the least one turn counts.
-- Retention (`app/retention.py`) deletes conversations idle for `AI_CHAT_RETENTION_DAYS` (default 180; with their messages, files and jobs), conversation-less sample jobs unchanged for `AI_FILE_TTL_DAYS` (with their files), files past `expires_at` (a job that showed one keeps its card), and files on disk under `uploads/` and `outputs/` that no row names and that are older than a day. Template mappings and `token_usage` are kept. It runs as a lifespan dependency of the `/ai/v1` router every `AI_RETENTION_INTERVAL_HOURS` (default 24, the first run one interval after startup, 0 = never), under a Postgres advisory lock so only one process sweeps at a time. By hand: `uv run python -m app.retention [--dry-run]` (production: `docker compose -f docker-compose.prod.yml exec ai .venv/bin/python -m app.retention`).
+- Retention (`app/retention.py`) deletes conversations idle for `AI_CHAT_RETENTION_DAYS` (default 180; with their messages, files and jobs), conversation-less sample jobs unchanged for `AI_FILE_TTL_DAYS` (with their files), files past `expires_at` (a job that showed one keeps its card), and files on disk under `uploads/` and `outputs/` that no row names and that are older than a day. Template mappings and `token_usage` are kept. It runs as a lifespan dependency of the `/ai/v1` router every `AI_RETENTION_INTERVAL_HOURS` (default 24, the first run one interval after startup, 0 = never), under a Postgres advisory lock so only one process sweeps at a time. By hand: `uv run python -m app.retention [--dry-run]` (production: `docker compose -f docker-compose.prod.yml exec ai python -m app.retention [--dry-run]`).
 
 ## Testing
 
@@ -140,4 +145,10 @@ See `.env.example`. Secrets (`ANTHROPIC_API_KEY`, `JWT_SECRET`, the two role pas
 
 ## Deployment
 
-Production is the root `docker-compose.prod.yml` (services `ai-migrate` and `ai`) behind the Caddy gateway route `handle /ai/*` with `flush_interval -1` (needed for SSE). First deploy order and details are in `../README-DEPLOYMENT.md` once Fase 1 lands. For RAG later: switch the `db` image to `pgvector/pgvector:pg17`, or move `gatra_budget_ai` to its own container with `pg_dump`.
+Production is the root `docker-compose.prod.yml` behind the Caddy gateway route `handle /ai/*` (`request_body max_size 15MB`, `reverse_proxy gatra-budget-ai:8000 { flush_interval -1 }`, needed for SSE). First deploy order and details: `../README-DEPLOYMENT.md`.
+
+- `Dockerfile`: two stages. The builder installs `uv.lock` without the dev group (`uv sync --locked --no-dev --no-install-project`, uv pinned to the local version). The final stage is `python:3.13-slim-bookworm` running as user `app` (uid 999), with `app/`, `alembic.ini` and `migrations/`, `APP_ENV=production`, `AI_DATA_DIR=/app/data`, a `HEALTHCHECK` on `/ai/health`, and uvicorn with `--proxy-headers`. Both stages use the same Python image because the venv points at its interpreter. `.dockerignore` keeps `.env`, `tests/`, `scripts/` and `data/` out.
+- Compose: `ai-migrate` (one-shot `alembic upgrade head`, after `db` is healthy) and `ai` (after `ai-migrate` succeeded; volume `ai-data:/app/data`, networks `default` and `edge` with the alias `gatra-budget-ai`, `BACKEND_BASE_URL=http://backend:8080`). Both read `.env.ai` (template `../.env.ai.example`) and only `JWT_SECRET` from the backend's `.env`, so the container never holds the backend's database password.
+- A new Alembic revision ships with the next `docker compose -f docker-compose.prod.yml up -d --build`: `ai-migrate` applies it before `ai` restarts. Keep revisions working on PG 17.
+- Smoke test before a deploy (optional): `docker build -t gatra-budget-ai:smoke .` and `docker run` with an env file whose database and backend URLs point at `host.docker.internal`.
+- For RAG later: switch the `db` image to `pgvector/pgvector:pg17`, or move `gatra_budget_ai` to its own container with `pg_dump`.
