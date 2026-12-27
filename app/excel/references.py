@@ -6,6 +6,8 @@ The backend finds a project by No SP2K and master data by name, trimmed and igno
 - exact: the backend would find it as it is (only the system's spelling is put in);
 - auto: equal once case, spaces and separators are ignored ("SP2K DEMO 2026 001" is
   "SP2K/DEMO/2026/001", "Gaji dan Tunjangan" is "Gaji & Tunjangan"): replaced, and reported;
+  So is a project named by exactly its title, when only one project has it, or only one
+  whose contract covers the row's billing months;
 - ask: only similar, or equal to more than one entry; the user picks one of the candidates;
 - missing: nothing close enough.
 
@@ -94,6 +96,16 @@ def loose(value: str) -> str:
     return _SEPARATORS.sub("-", text).strip("-")
 
 
+def title_key(value: str) -> str:
+    return " ".join(value.split()).casefold()
+
+
+def _covers(entry: Entry, months: tuple[str, ...]) -> bool:
+    return entry.months is not None and all(
+        entry.months[0] <= month <= entry.months[1] for month in months
+    )
+
+
 class References:
     def __init__(self, entries: Mapping[Reference, Iterable[Entry]]) -> None:
         self._entries: dict[Reference, tuple[Entry, ...]] = {
@@ -103,6 +115,12 @@ class References:
             reference: {key(entry.name): entry for entry in items}
             for reference, items in self._entries.items()
         }
+        self._titles: dict[Reference, dict[str, list[Entry]]] = {}
+        for reference, items in self._entries.items():
+            titles = self._titles.setdefault(reference, {})
+            for entry in items:
+                if entry.label:
+                    titles.setdefault(title_key(entry.label), []).append(entry)
         self._loose: dict[Reference, dict[str, list[Entry]]] = {}
         for reference, items in self._entries.items():
             index = self._loose.setdefault(reference, {})
@@ -117,7 +135,12 @@ class References:
         """The entry the backend would find for this name."""
         return self._exact[reference].get(key(name))
 
-    def match(self, reference: Reference, value: str) -> Match:
+    def titled(self, title: str) -> tuple[Entry, ...]:
+        """The projects of exactly this title."""
+        return tuple(self._titles["project"].get(title_key(title), []))
+
+    def match(self, reference: Reference, value: str, months: tuple[str, ...] = ()) -> Match:
+        """months: the billing months of the row, to choose between projects of one title."""
         if (entry := self.entry(reference, value)) is not None:
             return Match("exact", entry.name)
         same = self._loose[reference].get(loose(value), [])
@@ -125,6 +148,15 @@ class References:
             return Match("auto", same[0].name)
         if same:
             return Match("ask", candidates=tuple(Candidate(e.name, e.label, 100) for e in same))
+        titled = self._titles[reference].get(title_key(value), [])
+        if len(titled) > 1 and months:
+            covering = [e for e in titled if _covers(e, months)]
+            titled = covering or titled
+        if len(titled) == 1:
+            return Match("auto", titled[0].name)
+        if titled:
+            listed = tuple(Candidate(e.name, e.label, 100) for e in titled[:SUGGESTIONS])
+            return Match("ask", candidates=listed)
         candidates = self._similar(reference, value)
         return Match("ask", candidates=candidates) if candidates else Match("missing")
 

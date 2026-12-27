@@ -34,6 +34,9 @@ type Values = dict[str, str | None]
 class Row:
     number: int  # the row in the source sheet, as Excel numbers it; sent as the backend's "row"
     values: Values  # by template key; None (or "") is an empty cell
+    # Where the row is in the source sheet when its number does not say: one row of a wide
+    # sheet becomes several ("baris 3, Juli 2024").
+    origin: str | None = None
 
 
 @dataclass(frozen=True)
@@ -143,33 +146,41 @@ def resolve_references(
     columns: list[tuple[str, Reference]] = [
         (f.key, f.reference) for f in template.fields if f.reference
     ]
-    matches: dict[tuple[str, str], Match] = {}
-    seen: dict[tuple[str, str], list[int]] = {}
+    matches: dict[tuple[str, str, tuple[str, ...]], Match] = {}
+    seen: dict[tuple[str, str, Match], list[int]] = {}
     resolved: list[Row] = []
     errors: list[RowError] = []
     for row in rows:
         values = dict(row.values)
+        months = row_months(values)
         for key, reference in columns:
             value = values.get(key)
             if not value:
                 continue
-            if (key, value) not in matches:
-                matches[key, value] = references.match(reference, value)
-            match = matches[key, value]
-            seen.setdefault((key, value), []).append(row.number)
+            if (key, value, months) not in matches:
+                matches[key, value, months] = references.match(reference, value, months)
+            match = matches[key, value, months]
+            seen.setdefault((key, value, match), []).append(row.number)
             if match.name is not None:
                 values[key] = match.name
             else:
                 message = not_found(reference, value, match.candidates)
                 errors.append(RowError(row.number, key, message))
-        resolved.append(Row(row.number, values))
+        resolved.append(Row(row.number, values, row.origin))
 
     lookups = [
-        Lookup(key, value, match.status, match.name, match.candidates, tuple(seen[key, value]))
-        for (key, value), match in matches.items()
+        Lookup(key, value, match.status, match.name, match.candidates, tuple(numbers))
+        for (key, value, match), numbers in seen.items()
         if match.status != "exact"
     ]
     return resolved, lookups, errors
+
+
+def row_months(values: Values) -> tuple[str, ...]:
+    """The billing months of an invoice row: they tell the periods of one contract apart when
+    the file names the project by its title. Empty for the other templates."""
+    months = _PERIOD_SPLIT.split(values.get("periode_tagihan") or "")
+    return tuple(month for month in months if month)
 
 
 def not_found(reference: Reference, value: str, candidates: tuple[Candidate, ...]) -> str:

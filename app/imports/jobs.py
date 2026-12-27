@@ -28,7 +28,8 @@ Stored JSON:
   upload (mappings.auto_save),
   "template": {"id", "name", "differences", "origin", "constants"} (the template mapping it
   was made with, or saved as)}
-- rows: [{"row", "values": {key: text | None}, "errors": {key: message}}]
+- rows: [{"row", "values": {key: text | None}, "errors": {key: message}}], plus "origin" for
+  the rows of a wide sheet ("baris 3, Juli 2024"): their "row" is not a row of the sheet
 - validation: {"issues", "lookups", "checked", "created", "updated", "updated_keys",
   "preview_rows", "total_amount", "skipped", "applied_fixes", "output_file": FileRef,
   "notes": [note for the model]}
@@ -52,7 +53,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.backend import BackendClient, BackendError, BackendUnavailable
 from app.core.security import CurrentUser
-from app.excel.mapping import Mapped, Mapping, MappingError, apply, check, placeholders, read
+from app.excel.blocks import block_name
+from app.excel.inspect import column_index, column_letter
+from app.excel.mapping import (
+    DateFrom,
+    Mapped,
+    Mapping,
+    MappingError,
+    apply,
+    check,
+    placeholders,
+    read,
+)
 from app.excel.normalize import BadValue
 from app.excel.reader import Sheet
 from app.excel.templates import MAX_ROWS, TEMPLATES, ImportKind, Reference, Template
@@ -67,6 +79,7 @@ from app.excel.validate import (
 )
 from app.excel.writer import XLSX_MIME, write_template
 from app.files.storage import FileStore, output_path
+from app.imports.existing import settle
 from app.imports.fixes import find_fixes
 from app.models import ImportJob, StoredFile
 from app.repositories import import_jobs
@@ -179,24 +192,33 @@ async def create_jobs(
     mapped = apply(sheet, template, mapping)
     if not mapped.rows:
         raise MappingError(f"Tidak ada baris data di sheet {sheet.name} dengan mapping ini")
+    settled = await settle(
+        backend, user.token, template, mapping, mapped, ask=conversation_id is not None
+    )
+    if not settled.rows:
+        raise MappingError("Semua baris file ini sudah ada di sistem: tidak ada yang diimport")
     rule = mapping.model_copy(update={"sheet": sheet.name}).model_dump(mode="json")
     shown = [item.model_dump() for item in shown_mapping(template, mapping, mapped)]
     headers = [{"column": letter, "name": name} for letter, name in mapped.names.items()]
 
-    parts = [mapped.rows[i : i + MAX_ROWS] for i in range(0, len(mapped.rows), MAX_ROWS)]
+    parts = [settled.rows[i : i + MAX_ROWS] for i in range(0, len(settled.rows), MAX_ROWS)]
     errors = list(mapped.errors)
     if len(parts) > 1:
         # A No SP2K or No Invoice already in an earlier part: the check of one part cannot
         # see it, so it is kept as a problem of the cell, like a value that could not be read.
         within = {(e.row, e.field) for part in parts for e in duplicates(template, part)}
-        errors += [e for e in duplicates(template, mapped.rows) if (e.row, e.field) not in within]
+        errors += [e for e in duplicates(template, settled.rows) if (e.row, e.field) not in within]
 
     created: list[tuple[ImportJob, Validation]] = []
     for index, part in enumerate(parts):
         numbers = {row.number for row in part}
         last = part[-1].number if index < len(parts) - 1 else None
         start = parts[index - 1][-1].number if index else 0
-        skipped = [s for s in mapped.skipped if start < s.row and (last is None or s.row < last)]
+        skipped = [s for s in settled.skipped if start < s.row and (last is None or s.row < last)]
+        if (
+            mapping.blocks is not None and not mapping.blocks.once
+        ):  # sheet rows and row numbers differ: all on the first
+            skipped = settled.skipped if index == 0 else []
         job = ImportJob(
             id=uuid.uuid4(),
             user_id=user.user_id,
@@ -285,6 +307,7 @@ def _patched(
             "values": dict(item["values"]),
             "errors": dict(item["errors"]),
         }
+        | ({"origin": item["origin"]} if "origin" in item else {})
         for item in job.rows
     }
     changes: dict[int, list[str]] = {}
@@ -563,7 +586,15 @@ def kind_of(job: ImportJob) -> ImportKind:
 def job_out(job: ImportJob) -> ImportJobOut:
     """The job as the card shows it."""
     report = job.validation
-    issues = report["issues"]
+    origins = {item["row"]: item["origin"] for item in job.rows if "origin" in item}
+    issues = [
+        issue | {"message": f"{issue['message']} (asal: {origins[issue['row']]})"}
+        if issue["row"] in origins
+        else issue
+        for issue in report["issues"]
+    ]
+    if origins:  # hundreds of rows may lack a project: what the user corrects comes first
+        issues.sort(key=lambda issue: not in_the_file(issue["field"], issue["message"]))
     dry_run = None
     if report["created"] is not None:
         dry_run = DryRunOut(
@@ -594,6 +625,16 @@ def job_out(job: ImportJob) -> ImportJobOut:
             "template": job.mapping.get("template"),
             "can_save_template": can_save_template(job),
         }
+    )
+
+
+def in_the_file(field: str, message: str) -> bool:
+    """Whether a problem is a value of the file itself to look at, not something the system
+    lacks (a project, a contract covering the month) or a value computed from another one."""
+    return not (
+        field in ("no_sp2k", "periode_tagihan")
+        or "tidak ditemukan" in message
+        or "tidak bisa dihitung" in message
     )
 
 
@@ -674,6 +715,12 @@ def shown_mapping(template: Template, mapping: Mapping, mapped: Mapped) -> list[
     its values were read: an example, the value_map, or the master data it is matched to."""
     rules = {rule.key: rule for rule in mapping.fields}
     fill = set(mapping.fill_down)
+    named = dict(mapped.names)
+    if mapping.blocks is not None:  # "Februari 2024 / Tagihan" stands for every month's
+        first = column_index(mapping.blocks.first)
+        for col in range(first, first + mapping.blocks.width):
+            if name := named.get(column_letter(col)):
+                named[column_letter(col)] = block_name(name)
     shown: list[MappingShown] = []
     for target in template.fields:
         rule = rules.get(target.key)
@@ -682,12 +729,34 @@ def shown_mapping(template: Template, mapping: Mapping, mapped: Mapped) -> list[
         source: str | None = None
         notes: list[str] = []
         if rule.column is not None:
-            name = mapped.names.get(rule.column)
+            name = named.get(rule.column)
             source = f"{name} ({rule.column})" if name else f"Kolom {rule.column}"
         elif rule.format is not None:
-            source = placeholders(rule.format, lambda letter: mapped.names.get(letter, letter))
-        else:
+            source = placeholders(rule.format, lambda letter: named.get(letter, letter))
+        elif rule.block_title:
+            source = "Judul blok"
+        elif rule.date_from is not None:
+            source = f"Dihitung: {date_from_text(rule.date_from)}"
+        elif rule.if_filled is not None:
+            look = rule.if_filled
+            source = f"{look.field} terisi → {look.filled}, kosong → {look.empty}"
+        elif not rule.only_if_short:
             notes.append(f"“{rule.constant}” untuk semua baris")
+        if rule.only_if_short:
+            given = f"“{rule.constant}” " if rule.constant is not None else ""
+            notes.append(f"{given}hanya bila dibayar kurang dari nilai")
+        if rule.fallback is not None:
+            other = rule.fallback
+            if other.column is not None:
+                instead = named.get(other.column) or f"Kolom {other.column}"
+            elif other.date_from is not None:
+                instead = date_from_text(other.date_from)
+            else:
+                instead = f"“{other.constant}”"
+            notes.append(f"bila kosong: {instead}")
+        if rule.contains:
+            words = [f"berisi {k} → {v}" for k, v in rule.contains.items()]
+            notes.append(", ".join(words))
         if rule.value_map:
             pairs = [f"{k} → {v or 'kosong'}" for k, v in list(rule.value_map.items())[:3]]
             more = len(rule.value_map) - len(pairs)
@@ -703,11 +772,23 @@ def shown_mapping(template: Template, mapping: Mapping, mapped: Mapped) -> list[
     return shown
 
 
+def date_from_text(source: DateFrom) -> str:
+    """ "tgl_bayar - 25 hari", "tanggal 10, 1 bulan sebelum periode_tagihan"."""
+    text = source.field
+    if source.months:
+        text = f"{abs(source.months)} bulan {'sebelum' if source.months < 0 else 'setelah'} {text}"
+    if source.day:
+        text = f"tanggal {source.day}, {text}"
+    if source.days:
+        text += f" {'-' if source.days < 0 else '+'} {abs(source.days)} hari"
+    return text
+
+
 async def _check(
     backend: BackendClient, token: str, template: Template, stored: list[dict[str, Any]]
 ) -> tuple[Validation, dict[str, Any]]:
     """Validate the stored rows; the result and what of it is stored with the job."""
-    rows = [Row(item["row"], dict(item["values"])) for item in stored]
+    rows = [Row(item["row"], dict(item["values"]), item.get("origin")) for item in stored]
     errors = [
         RowError(item["row"], key, message)
         for item in stored
@@ -752,6 +833,7 @@ def _stored(rows: Iterable[Row], errors: Iterable[RowError]) -> list[dict[str, A
         problems.setdefault(error.row, {}).setdefault(error.field, error.message)
     return [
         {"row": row.number, "values": row.values, "errors": problems.get(row.number, {})}
+        | ({"origin": row.origin} if row.origin else {})
         for row in rows
     ]
 
@@ -763,6 +845,12 @@ def _read(template: Template, mapping: Mapping, key: str, value: str) -> str | N
         return read(template.field(key), value.strip() or None, None, mapping)
     except BadValue as exc:
         raise JobError(f"{key}: {exc}") from None
+
+
+def amount_of(text: str | None) -> float | None:
+    """An amount as a number, for a table; None when empty or not one."""
+    value = _decimal(text)
+    return None if value is None else float(value)
 
 
 def _decimal(text: str | None) -> Decimal | None:

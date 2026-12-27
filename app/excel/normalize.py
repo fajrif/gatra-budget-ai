@@ -236,6 +236,8 @@ _MONTH_NAMES = {
     12: ("desember", "december"),
 }
 
+MONTH_LABELS = tuple(names[0].capitalize() for names in _MONTH_NAMES.values())
+
 _TIME = r"(?:[ T]\d{1,2}[:.]\d{2}(?:[:.]\d{2})?(?:\.\d+)?\s*(?:am|pm)?)?"
 _ISO_DATE = re.compile(rf"^(\d{{4}})[-/.](\d{{1,2}})[-/.](\d{{1,2}}){_TIME}$", re.IGNORECASE)
 _NUMERIC_DATE = re.compile(rf"^(\d{{1,2}})[-/.](\d{{1,2}})[-/.](\d{{2,4}}){_TIME}$", re.IGNORECASE)

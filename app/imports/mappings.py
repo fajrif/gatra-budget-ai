@@ -3,9 +3,12 @@ again without the model planning it (chat: @"name", or the offer after inspect_f
 
 A file has a template's format when every column the template reads has the same header name
 (ignoring case and spacing) at the same letter; other columns may differ, and the card lists
-how. The header may sit on another row (a title line more): the data rows move with it.
+how. In a wide sheet the names inside a block count, not its title: next month's file has a
+block more, and the template reads up to the last one. The header may sit on another row
+(a title line more): the data rows move with it.
 What was true only of the sample file is not saved: its last row, the rows it skipped, and
-the year assumed for periods written without one (apply_template asks for it again).
+the year assumed for periods written without one (apply_template asks for it again); nor is
+the user's choice for invoices already in the system, which is asked for every file.
 
 A file mapped without a template is saved on its own once it is uploaded (auto_save), under
 the name the model gave apply_mapping plus the next version ("Rekap Tagihan Invoice - Ver.2"),
@@ -23,8 +26,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.backend import BackendClient
 from app.core.security import CurrentUser
-from app.excel.inspect import column_letter, column_names, find_header, first_data_row
-from app.excel.mapping import Mapped, Mapping
+from app.excel.blocks import block_name, is_month
+from app.excel.inspect import (
+    column_index,
+    column_letter,
+    column_names,
+    find_header,
+    first_data_row,
+)
+from app.excel.mapping import Blocks, Existing, Mapped, Mapping
 from app.excel.reader import Sheet
 from app.excel.templates import TEMPLATES, ImportKind
 from app.imports import jobs
@@ -168,8 +178,10 @@ async def save_from_job(
 
     template = TEMPLATES[jobs.kind_of(job)]
     rule = Mapping.model_validate(job.mapping["rule"]).model_copy(
-        update={"last_row": None, "skip_rows": [], "year": None}
+        update={"last_row": None, "skip_rows": [], "year": None, "existing": None}
     )
+    if rule.blocks is not None and not rule.blocks.once:
+        rule = rule.model_copy(update={"blocks": rule.blocks.model_copy(update={"last": None})})
     names = {header["column"]: header["name"] for header in headers}
     fields = jobs.shown_mapping(template, rule, Mapped([], [], [], names))
     saved = ImportMapping(
@@ -288,6 +300,10 @@ def fit(saved: ImportMapping, sheet: Sheet) -> Fit | str:
     """Whether the sheet has the template's format: the Fit, or what does not match."""
     rule = Mapping.model_validate(saved.rule)
     wanted = {header["column"]: header["name"] for header in saved.headers}
+    wanted_all = wanted
+    if rule.blocks is not None:
+        wanted = _one_block(rule.blocks, wanted)
+    shown = old = ""
     read = sorted({letter for f in rule.fields for letter in f.letters()} | set(rule.fill_down))
     rows = [saved.header_row]
     guessed = find_header(sheet)
@@ -296,25 +312,79 @@ def fit(saved: ImportMapping, sheet: Sheet) -> Fit | str:
     problem: str | None = None
     for row in rows:
         found = headers_at(sheet, row)
+        if rule.blocks is not None:
+            shown = _titles(rule.blocks, found)
+            old = _titles(rule.blocks, wanted_all)
+            found = _one_block(rule.blocks, found)
         wrong = [letter for letter in read if _fold(found.get(letter)) != _fold(wanted.get(letter))]
         if not wrong:
-            return Fit(row, _differences(saved, row, wanted, found, set(read)))
+            differences = _differences(saved, row, wanted, found, set(read))
+            if rule.blocks is not None and shown != old:
+                differences.append(f"blok {shown}, di template {old}")
+            return Fit(row, differences)
         if problem is None:
             problem = _mismatch(row, wanted, found, wrong)
     return problem or "header tidak ditemukan"
 
 
-def applied(saved: ImportMapping, sheet: Sheet, found: Fit, year: int | None) -> Mapping:
-    """The template's rule for this sheet: its name, and the data rows moved with the header."""
+def _one_block(blocks: Blocks, names: dict[str, str]) -> dict[str, str]:
+    """The headers with the first block only, its names without the month: the other blocks
+    repeat it. A block of one column has nothing but its month, which is not compared."""
+    first = column_index(blocks.first)
+    kept: dict[str, str] = {}
+    for letter, name in names.items():
+        col = column_index(letter)
+        if col < first:
+            kept[letter] = name
+        elif col < first + blocks.width:
+            kept[letter] = "bulan" if blocks.width == 1 and is_month(name) else block_name(name)
+    return kept
+
+
+def _titles(blocks: Blocks, names: dict[str, str]) -> str:
+    """ "Februari 2024 s/d Agustus 2026": the first and last block of a header."""
+    first = column_index(blocks.first)
+    starts = [
+        name.split(" / ", 1)[0]
+        for letter, name in names.items()
+        if column_index(letter) >= first
+        and (column_index(letter) - first) % blocks.width == 0
+        and is_month(name.split(" / ", 1)[0])
+    ]
+    return f"{starts[0]} s/d {starts[-1]}" if starts else "tanpa judul bulan"
+
+
+def applied(
+    saved: ImportMapping,
+    sheet: Sheet,
+    found: Fit,
+    year: int | None,
+    start: str | None = None,
+    last: str | None = None,
+    existing: Existing | None = None,
+) -> Mapping:
+    """The template's rule for this sheet: its name, and the data rows moved with the header.
+    start, last and existing are for this file only, over what the template says. Raises
+    ValueError when a block is not one."""
     rule = Mapping.model_validate(saved.rule)
     shift = found.header_row - saved.header_row
     first = rule.first_row + shift if rule.first_row else None
+    blocks = rule.blocks
+    if blocks is not None:
+        kept = blocks.last if blocks.once else None
+        title_row = blocks.title_row + shift if blocks.title_row else None
+        blocks = Blocks.model_validate(
+            blocks.model_dump()
+            | {"title_row": title_row, "last": last or kept, "start": start or blocks.start}
+        )
     return rule.model_copy(
         update={
             "sheet": sheet.name,
             "header_row": found.header_row,
             "first_row": first,
             "year": year,
+            "blocks": blocks,
+            "existing": existing or rule.existing,
         }
     )
 

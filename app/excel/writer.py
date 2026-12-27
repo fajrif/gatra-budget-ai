@@ -91,6 +91,7 @@ REFERENCE_LISTS: dict[ImportKind, tuple[ReferenceList, ...]] = {
 }
 
 type CellValue = str | int | float | date | None
+type Listed = tuple[int, int | str, str, str]  # row in Data, in the source, column, message
 
 
 class Written(NamedTuple):
@@ -117,7 +118,7 @@ def write_template(
 
     _header(data, template)
     notes = _notes(template, rows, problems)
-    listed: list[tuple[int, int, str, str]] = []
+    listed: list[Listed] = []
     for index, row in enumerate(rows, start=2):
         for column, field in enumerate(template.fields, start=1):
             cell = _put(data, index, column, cell_value(field, row.values.get(field.key)))
@@ -127,7 +128,7 @@ def write_template(
                 cell.number_format = TEXT_FORMAT
             for message in notes.get((row.number, field.key), []):
                 cell.fill = PROBLEM_FILL
-                listed.append((index, row.number, field.key, message))
+                listed.append((index, row.origin or row.number, field.key, message))
 
     lists = _references(reference, template, references)
     _dropdowns(data, template, lists)
@@ -262,7 +263,7 @@ def _guide(sheet: Worksheet, template: Template, has_problems: bool) -> None:
         sheet.append([f"• {rule}"])
 
 
-def _problems(sheet: Worksheet, listed: list[tuple[int, int, str, str]]) -> None:
+def _problems(sheet: Worksheet, listed: list[Listed]) -> None:
     """One line per problem: the row in the Data sheet, the row in the source file (as the
     chat names it), the column and the message."""
     for column, width in enumerate(PROBLEM_WIDTHS, start=1):
