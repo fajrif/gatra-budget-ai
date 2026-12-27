@@ -7,16 +7,16 @@ after AI_FILE_TTL_DAYS; the retention task removes them later.
 import hashlib
 import logging
 import uuid
-from datetime import UTC, datetime, timedelta
 
 import anyio
 from fastapi import APIRouter, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import SettingsDep
-from app.core.security import UserDep
+from app.core.config import Settings, SettingsDep
+from app.core.security import CurrentUser, UserDep
 from app.db.engine import SessionDep
-from app.files.storage import FileStoreDep, upload_path
+from app.files.storage import FileStore, FileStoreDep, upload_path
 from app.files.upload import BadUpload, check_upload
 from app.models import StoredFile
 from app.repositories import files
@@ -37,6 +37,17 @@ async def upload_file(
     settings: SettingsDep,
     store: FileStoreDep,
 ) -> FileRef:
+    return FileRef.of(await save_upload(file, user, session, settings, store))
+
+
+async def save_upload(
+    file: UploadFile,
+    user: CurrentUser,
+    session: AsyncSession,
+    settings: Settings,
+    store: FileStore,
+) -> StoredFile:
+    """Check and store an uploaded Excel or CSV file (400 or 413 when it cannot be used)."""
     limit = settings.max_upload_bytes
     # One byte past the limit is enough to know it is too large.
     data = await file.read(limit + 1)
@@ -58,7 +69,7 @@ async def upload_file(
         sha256=hashlib.sha256(data).hexdigest(),
         sheet_count=upload.sheet_count,
         storage_path=upload_path(user.user_id, file_id, upload.extension),
-        expires_at=datetime.now(UTC) + timedelta(days=settings.ai_file_ttl_days),
+        expires_at=store.expires_at(),
     )
     await anyio.to_thread.run_sync(store.write, stored.storage_path, data)
     session.add(stored)
@@ -68,7 +79,7 @@ async def upload_file(
         # Not in a thread: after a cancellation, awaiting would be cancelled at once.
         store.delete(stored.storage_path)
         raise
-    return FileRef.of(stored)
+    return stored
 
 
 @router.get("/{file_id}/download")

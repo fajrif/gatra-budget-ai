@@ -23,6 +23,7 @@ from tests.auth import SECRET, bearer, make_token
 from tests.fake_backend import FakeBackend
 from tests.fake_claude import FakeClaude
 from tests.fake_readonly import FakeReadOnlyDB
+from tests.import_setup import conversation, ctx, source  # noqa: F401 (fixtures)
 
 # Tests must not depend on the developer's .env. Environment variables beat .env,
 # so these values win during pytest even when .env holds other ones.
@@ -30,6 +31,8 @@ os.environ.setdefault("APP_ENV", "test")
 os.environ.setdefault("JWT_SECRET", "test-secret")
 os.environ.setdefault("LLM_MODEL", "claude-haiku-5-5")
 os.environ.setdefault("LLM_EFFORT", "low")
+# No retention sweeps in the background of a test; tests/test_retention.py runs them itself.
+os.environ.setdefault("AI_RETENTION_INTERVAL_HOURS", "0")
 
 ALEMBIC_INI = Path(__file__).resolve().parent.parent / "alembic.ini"
 TABLES = ", ".join(table.name for table in Base.metadata.sorted_tables)

@@ -1,0 +1,15 @@
+# Only what the image needs goes into the build context (see Dockerfile). Never secrets:
+# .env holds the local ANTHROPIC_API_KEY and database passwords.
+.git
+.env
+.env.*
+!.env.example
+.venv
+data
+tests
+docs
+scripts
+**/__pycache__
+.pytest_cache
+.ruff_cache
+.DS_Store

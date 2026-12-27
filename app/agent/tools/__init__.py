@@ -8,6 +8,8 @@ from typing import Any
 from anthropic.types.beta import BetaToolParam
 
 from app.agent.tools.cost_operations import LIST_COST_OPERATIONS
+from app.agent.tools.files import INSPECT_FILE, READ_ROWS
+from app.agent.tools.imports import APPLY_MAPPING, APPLY_TEMPLATE, PATCH_ROWS
 from app.agent.tools.invoices import LIST_INVOICES
 from app.agent.tools.master_data import LIST_MASTER_DATA, LIST_PROJECT_GROUPS
 from app.agent.tools.projects import LIST_PROJECTS
@@ -45,10 +47,17 @@ DATA_TOOLS = (
     GET_PROJECTS_SUMMARY,
     GET_PROJECT_SUMMARY,
     GET_OPERATIONAL_SUMMARY,
+    INSPECT_FILE,
+    READ_ROWS,
+    APPLY_MAPPING,
+    APPLY_TEMPLATE,
+    PATCH_ROWS,
 )
 EVERYONE = _toolset(*DATA_TOOLS, SHOW_TABLE)
 WITH_SQL = _toolset(*DATA_TOOLS, DESCRIBE_VIEWS, RUN_SQL, SHOW_TABLE)
 TOOLS = WITH_SQL.tools  # every tool, by name
+# Mapping a sample file for the master page's Upload Template (app/agent/sample.py).
+SAMPLE = _toolset(INSPECT_FILE, READ_ROWS, APPLY_MAPPING)
 
 
 def toolset_for(user: CurrentUser, sql_available: bool) -> Toolset:

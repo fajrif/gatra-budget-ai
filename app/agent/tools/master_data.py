@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from app.agent.tools.common import total
 from app.agent.tools.registry import Tool, ToolContext
+from app.excel.references import SOURCES
 
 
 class ListProjectGroupsInput(BaseModel):
@@ -47,17 +48,12 @@ LIST_PROJECT_GROUPS = Tool(
 )
 
 
-# kind -> (path, key in the response, field that holds the name)
 MASTER = {
-    "klien": ("/api/clients", "clients", "name"),
-    "jenis_kontrak": ("/api/contract-types", "contract_types", "name"),
-    "jenis_biaya": ("/api/cost-types", "cost_types", "nama_biaya"),
-    "jenis_beban_operasional": (
-        "/api/operational-cost-types",
-        "operational_cost_types",
-        "nama_biaya",
-    ),
-    "jenis_potongan": ("/api/deduction-types", "deduction_types", "nama"),
+    "klien": SOURCES["client"],
+    "jenis_kontrak": SOURCES["contract_type"],
+    "jenis_biaya": SOURCES["cost_type"],
+    "jenis_beban_operasional": SOURCES["operational_cost_type"],
+    "jenis_potongan": SOURCES["deduction_type"],
 }
 
 
@@ -68,10 +64,10 @@ class ListMasterDataInput(BaseModel):
 
 
 async def list_master_data(ctx: ToolContext, args: ListMasterDataInput) -> dict[str, Any]:
-    path, key, name = MASTER[args.kind]
-    data = await ctx.backend.get(path, ctx.user.token, params={"all": "true"})
+    source = MASTER[args.kind]
+    data = await ctx.backend.get(source.path, ctx.user.token, params={"all": "true"})
     # Only id and name: a client's contact person, phone and address never leave the backend.
-    rows = [{"id": item["id"], "nama": item[name]} for item in data[key]]
+    rows = [{"id": item["id"], "nama": item[source.name]} for item in data[source.key]]
     return {"dataset_id": ctx.save_dataset(rows), "count": len(rows), "items": rows}
 
 

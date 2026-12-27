@@ -44,6 +44,15 @@ class Settings(BaseSettings):
     ai_max_upload_mb: int = Field(default=10, gt=0)
     ai_file_ttl_days: int = Field(default=7, gt=0)  # then the file can no longer be used
 
+    # Tokens one user may use per day (WIB): input, cache writes and output; cache reads are
+    # not counted. 0: no limit.
+    ai_daily_token_limit: int = Field(default=1_000_000, ge=0)
+    # Retention: conversations idle this long are deleted, with their files and jobs.
+    ai_chat_retention_days: int = Field(default=180, gt=0)
+    # How often the retention task runs; the first run is one interval after startup.
+    # 0: it does not run (then run `python -m app.retention` some other way).
+    ai_retention_interval_hours: float = Field(default=24, ge=0)
+
     @field_validator("log_level", mode="before")
     @classmethod
     def _uppercase_log_level(cls, value: object) -> object:

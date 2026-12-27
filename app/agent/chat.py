@@ -7,6 +7,7 @@ conversation before it, so editing an earlier message would invalidate the block
 """
 
 import logging
+import time
 import uuid
 from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass, field
@@ -32,8 +33,11 @@ from app.clients.backend import BackendClient
 from app.core.config import Effort
 from app.core.security import CurrentUser
 from app.db.readonly import ReadOnlyDB
+from app.files.attached import AttachedFiles
+from app.files.storage import FileStore
+from app.llm.usage import Usage
 from app.models import Conversation, Message
-from app.repositories import conversations, messages
+from app.repositories import conversations, files, messages, token_usage
 
 logger = logging.getLogger(__name__)
 
@@ -77,8 +81,20 @@ class Reply:
     text: str = ""  # text of the current round only
     final: BetaMessage | None = None  # the response that ended the turn without a tool call
     notice: dict[str, Any] | None = None
-    input_tokens: int = 0
-    output_tokens: int = 0
+    # For the log line of the turn (and the daily quota: usage).
+    usage: Usage = field(default_factory=Usage)
+    tool_calls: int = 0
+    request_ids: list[str] = field(default_factory=list)  # Anthropic's, one per response
+    started: float = field(default_factory=time.monotonic)
+    first_shown: float | None = None  # when the first text or tool chip was sent
+
+    @property
+    def status(self) -> str:
+        return "error" if self.notice else "complete" if self.final else "stopped"
+
+    def shown(self) -> None:
+        if self.first_shown is None:
+            self.first_shown = time.monotonic()
 
     def add_text(self, delta: str) -> None:
         self.text += delta
@@ -111,6 +127,7 @@ async def run_turn(
     client: anthropic.AsyncAnthropic,
     backend: BackendClient,
     readonly: ReadOnlyDB | None,
+    store: FileStore,
     turn: Turn,
 ) -> AsyncGenerator[ServerSentEvent]:
     assistant_id = uuid.uuid4()
@@ -124,7 +141,15 @@ async def run_turn(
     )
 
     reply = Reply()
-    ctx = ToolContext(backend, turn.user, readonly)
+    attached = await files.of_conversation(session, turn.user.user_id, turn.conversation_id)
+    ctx = ToolContext(
+        backend,
+        turn.user,
+        readonly,
+        files=AttachedFiles(store, {f.id: f for f in attached}),
+        session=session,
+        conversation_id=turn.conversation_id,
+    )
     toolset = toolset_for(turn.user, sql_available=readonly is not None)
     fallback = turn.model in FALLBACK_MODELS
     try:
@@ -144,14 +169,16 @@ async def run_turn(
                 fallbacks="default" if fallback else omit,
                 betas=[THINKING_BETA, FALLBACK_BETA] if fallback else [THINKING_BETA],
             ) as stream:
+                if stream.request_id:
+                    reply.request_ids.append(stream.request_id)
                 async for delta in stream.text_stream:
                     if not reply.text and reply.parts and reply.parts[-1]["type"] == "text":
                         delta = "\n\n" + delta  # this round's text right after the last one's
                     reply.add_text(delta)
+                    reply.shown()
                     yield ServerSentEvent(event="text_delta", data={"text": delta})
                 response = await stream.get_final_message()
-            reply.input_tokens += response.usage.input_tokens
-            reply.output_tokens += response.usage.output_tokens
+            reply.usage.add(response.usage)
 
             # Tools run only on "tool_use". On max_tokens or refusal a tool call may be cut off.
             if response.stop_reason != "tool_use":
@@ -161,6 +188,7 @@ async def run_turn(
             for call in response.content:
                 if call.type != "tool_use":
                     continue
+                reply.tool_calls += 1
                 tool = toolset.tools.get(call.name)
                 chip = None
                 if tool is not None and tool.label:  # show_table has none: its table shows
@@ -172,6 +200,7 @@ async def run_turn(
                         "status": "running",
                     }
                     reply.parts.append(chip)
+                    reply.shown()
                     yield ServerSentEvent(
                         event="tool_start", data={k: chip[k] for k in ("id", "name", "label")}
                     )
@@ -196,14 +225,21 @@ async def run_turn(
         if reply.notice:
             yield ServerSentEvent(event="error", data=reply.notice)
         else:
-            usage = {"input_tokens": reply.input_tokens, "output_tokens": reply.output_tokens}
+            usage = {
+                "input_tokens": reply.usage.input_tokens,
+                "output_tokens": reply.usage.output_tokens,
+            }
             yield ServerSentEvent(event="usage", data=usage)
             stop_reason = reply.final.stop_reason if reply.final else None
             yield ServerSentEvent(event="done", data={"stop_reason": stop_reason})
     except anthropic.APIError as exc:
         logger.warning(
             "Claude request failed",
-            extra={"conversation_id": str(turn.conversation_id), "error": type(exc).__name__},
+            extra={
+                "conversation_id": str(turn.conversation_id),
+                "error": type(exc).__name__,
+                "anthropic_request_id": getattr(exc, "request_id", None),
+            },
         )
         reply.notice = _notice_for(exc)
         yield ServerSentEvent(event="error", data=reply.notice)
@@ -217,7 +253,35 @@ async def run_turn(
         # Runs on every way out, also when the user presses stop: the request is then
         # cancelled, and the shield keeps that cancellation from stopping these writes.
         with anyio.CancelScope(shield=True):
-            await _save_turn(session, turn, assistant_id, reply)
+            try:
+                await _save_turn(session, turn, assistant_id, reply)
+            finally:
+                _log_turn(turn, reply)
+
+
+def _log_turn(turn: Turn, reply: Reply) -> None:
+    """One JSON line per turn: what it cost and how long it took. Never the text."""
+    final = reply.final
+    now = time.monotonic()
+    logger.info(
+        "chat turn",
+        extra={
+            "conversation_id": str(turn.conversation_id),
+            "user_id": str(turn.user.user_id),
+            "model": final.model if final else turn.model,
+            "effort": turn.effort,
+            "status": reply.status,
+            "stop_reason": final.stop_reason if final else None,
+            "tool_calls": reply.tool_calls,
+            **reply.usage.as_dict(),
+            "latency_ms": round((now - reply.started) * 1000),
+            # Until the user saw something: the first text or tool chip.
+            "ttft_ms": round((reply.first_shown - reply.started) * 1000)
+            if reply.first_shown is not None
+            else None,
+            "anthropic_request_ids": reply.request_ids,
+        },
+    )
 
 
 def _notice_for(exc: anthropic.APIError) -> dict[str, Any]:
@@ -236,7 +300,8 @@ def _content(response: BetaMessage) -> list[dict[str, Any]]:
 async def _save_turn(
     session: AsyncSession, turn: Turn, assistant_id: uuid.UUID, reply: Reply
 ) -> None:
-    """Store the turn (also a partial one) and release the turn lock.
+    """Store the turn (also a partial one), add its tokens to the user's day and release the
+    turn lock.
 
     Each finished tool round becomes two hidden messages (display NULL): the response that
     called the tools and the tool results. The last message carries what the user saw.
@@ -283,8 +348,6 @@ async def _save_turn(
         parts.append(
             {"type": "notice", "tone": "error", "title": "Jawaban terhenti", **reply.notice}
         )
-    status = "error" if reply.notice else "complete" if final else "stopped"
-
     session.add(
         Message(
             id=assistant_id,
@@ -293,7 +356,7 @@ async def _save_turn(
             role="assistant",
             kind="assistant",
             api_content=content,
-            display={"parts": parts, "status": status},
+            display={"parts": parts, "status": reply.status},
             search_text="\n".join(p["text"] for p in parts if p["type"] == "text"),
             model=final.model if final else turn.model,
             effort=turn.effort,
@@ -301,6 +364,7 @@ async def _save_turn(
             usage=final.usage.to_dict() if final else None,
         )
     )
+    await token_usage.add(session, turn.user.user_id, reply.usage)
     await session.execute(
         update(Conversation)
         .where(Conversation.id == turn.conversation_id)

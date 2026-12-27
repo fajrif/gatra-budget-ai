@@ -1,6 +1,8 @@
 """show_table: show a dataset as a table card. The model picks the columns; the rows and the
 totals come from the dataset itself, so no number in a table passes through the model."""
 
+import re
+from collections.abc import Callable
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -46,6 +48,16 @@ async def show_table(ctx: ToolContext, args: ShowTableInput) -> dict[str, Any]:
     numeric = {c.key for c in args.columns if c.type in ("currency", "number")}
     if not set(args.total_of) <= numeric:
         raise ToolError("total_of hanya untuk kolom currency/number yang ditampilkan.")
+    # The frontend formats by type: text such as "98.500.000,00" or "01/02/2026" from an
+    # uploaded file would show as a wrong amount or date.
+    for column in args.columns:
+        check = _TYPE_CHECKS.get(column.type)
+        if check and any(
+            not check[0](row[column.key]) for row in rows if row[column.key] is not None
+        ):
+            raise ToolError(
+                f"Kolom {column.key} berisi nilai yang bukan {check[1]}. Pakai type text."
+            )
 
     total_row = None
     if args.total_of:
@@ -74,3 +86,20 @@ SHOW_TABLE = Tool(
     handler=show_table,
     label=None,  # no chip: the table itself is what the user sees
 )
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _is_iso_date(value: Any) -> bool:
+    return isinstance(value, str) and bool(_ISO_DATE.match(value))
+
+
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_TYPE_CHECKS: dict[str, tuple[Callable[[Any], bool], str]] = {
+    "currency": (_is_number, "angka"),
+    "number": (_is_number, "angka"),
+    "percent": (_is_number, "angka"),
+    "date": (_is_iso_date, "tanggal YYYY-MM-DD"),
+}

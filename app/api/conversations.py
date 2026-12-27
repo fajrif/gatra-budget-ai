@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from app.core.security import UserDep
 from app.db.engine import SessionDep
 from app.files.storage import FileStoreDep
+from app.imports import jobs
 from app.models import Conversation
 from app.repositories import conversations, files
 from app.schemas.conversation import (
@@ -82,8 +83,11 @@ async def delete_conversation(
 
 
 @router.get("/{conversation_id}/messages")
-async def list_messages(conversation: OwnedConversationDep, session: SessionDep) -> MessagesOut:
+async def list_messages(
+    conversation: OwnedConversationDep, user: UserDep, session: SessionDep
+) -> MessagesOut:
+    shown = await conversations.shown_messages(session, conversation.id)
     return MessagesOut(
         conversation=await conversations.get_summary(session, conversation.id),
-        messages=await conversations.shown_messages(session, conversation.id),
+        messages=await jobs.refresh_cards(session, user.user_id, conversation.id, shown),
     )

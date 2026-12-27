@@ -5,6 +5,7 @@ parsing and error mapping are part of the test.
 """
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 import httpx2
@@ -32,8 +33,10 @@ def _block(
 
 class FakeClaude:
     def __init__(self) -> None:
-        self.responses: list[httpx2.Response] = []
+        # A callable answers from the request: a tool input that needs an id made meanwhile.
+        self.responses: list[httpx2.Response | Callable[[httpx2.Request], httpx2.Response]] = []
         self.requests: list[httpx2.Request] = []
+        self.queued = 0  # answers queued so far; the Nth has request id "req_test_N"
 
     def answer(self, *chunks: str, stop_reason: str = "end_turn") -> None:
         """Queue a streamed answer: a (hidden) thinking block, then text in these chunks."""
@@ -50,6 +53,19 @@ class FakeClaude:
         before = [({"type": "text", "text": ""}, [{"type": "text_delta", "text": text}])]
         self._queue(block, deltas, "tool_use", before if text else [])
 
+    def call_tool_from(
+        self, name: str, make_input: Callable[[dict[str, Any]], dict[str, Any]]
+    ) -> None:
+        """Queue a tool call whose input is made from the request's JSON body when it comes."""
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            self.call_tool(name, make_input(json.loads(request.content)))
+            response = self.responses.pop()  # the one call_tool just queued
+            assert isinstance(response, httpx2.Response)
+            return response
+
+        self.responses.append(respond)
+
     def _queue(
         self,
         block: dict[str, Any],
@@ -65,7 +81,13 @@ class FakeClaude:
             "content": [],
             "stop_reason": None,
             "stop_sequence": None,
-            "usage": {"input_tokens": 12, "output_tokens": 1},
+            # Every answer uses 12 + 100 + 7 = 119 tokens that the daily quota counts.
+            "usage": {
+                "input_tokens": 12,
+                "cache_creation_input_tokens": 100,
+                "cache_read_input_tokens": 1000,
+                "output_tokens": 1,
+            },
         }
         thinking = {"type": "thinking", "thinking": "", "signature": ""}
         events = [
@@ -85,11 +107,9 @@ class FakeClaude:
             },
             {"type": "message_stop"},
         ]
-        self.responses.append(
-            httpx2.Response(
-                200, headers={"content-type": "text/event-stream"}, content=_sse(events)
-            )
-        )
+        self.queued += 1
+        headers = {"content-type": "text/event-stream", "request-id": f"req_test_{self.queued}"}
+        self.responses.append(httpx2.Response(200, headers=headers, content=_sse(events)))
 
     def fail(self, status_code: int, error_type: str) -> None:
         """Queue an API error, e.g. 529 overloaded_error."""
@@ -107,7 +127,8 @@ class FakeClaude:
     def client(self) -> AsyncAnthropic:
         def handle(request: httpx2.Request) -> httpx2.Response:
             self.requests.append(request)
-            return self.responses.pop(0)
+            response = self.responses.pop(0)
+            return response(request) if callable(response) else response
 
         http = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
         # max_retries=0: a queued error is answered once, not retried by the SDK.
