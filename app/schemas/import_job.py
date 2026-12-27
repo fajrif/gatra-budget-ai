@@ -2,11 +2,12 @@
 (src/types/ai.ts). Row numbers are the rows of the user's source sheet, as Excel shows them."""
 
 import uuid
-from typing import Any, Literal
+from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from app.excel.templates import ImportKind
+from app.excel.templates import MAX_ROWS, ImportKind
 from app.schemas.files import FileRef
 
 type CellValue = str | int | float | None
@@ -24,6 +25,12 @@ class RowPatch(BaseModel):
     row: int
     field: str
     value: str
+
+
+class RowPatches(BaseModel):
+    """PATCH /ai/v1/import-jobs/{id}/rows: the patches of a fix button."""
+
+    patches: list[RowPatch] = Field(min_length=1, max_length=MAX_ROWS)
 
 
 class ImportFix(BaseModel):
@@ -61,6 +68,15 @@ class RowError(BaseModel):
     message: str
 
 
+class CommitResult(BaseModel):
+    """What the upload did, as the backend's import reported it."""
+
+    created: int
+    updated: int
+    committed_at: datetime
+    committed_by: str  # the uploader's name (the job's owner)
+
+
 class ImportJobOut(BaseModel):
     id: uuid.UUID
     kind: ImportKind
@@ -78,5 +94,5 @@ class ImportJobOut(BaseModel):
     dry_run: DryRunOut | None  # what uploading the rows without issues would do
     total_amount: float | None  # sum of the amount column (nilai / jumlah)
     output_file: FileRef | None = None
-    result: dict[str, Any] | None = None
+    result: CommitResult | None = None  # once uploaded
     errors: list[RowError] = []  # the backend's rejection of a failed upload

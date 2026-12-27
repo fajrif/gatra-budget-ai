@@ -1,9 +1,17 @@
 """Import jobs: a source sheet mapped to a template, its rows, and their check.
 
 apply_mapping creates them, one per 1000 rows (the backend's limit per import); patch_rows
-corrects one. Both check every row again (validate.py, the backend's dry run included) and the
-result is shown as a "Hasil Mapping" card. A job only ever touches the AI database: uploading it
-is the user's own action (the confirm button), never the model's.
+corrects one, and so does a fix button on the card (fixes.py). Each checks every row again
+(validate.py, the backend's dry run included) and the result is shown as a "Hasil Mapping"
+card. Uploading is the user's own action, the card's confirm button (begin_commit and
+commit_job), never the model's: the only place where rows are imported for real.
+
+Status: validated (checked, maybe with problems) -> committing -> committed, or failed when the
+backend refused the upload or did not answer; a failed job can be corrected and uploaded again.
+committing and committed jobs are never changed again.
+
+The model does not see what the user does on the card. Each such action leaves a note on the
+job; the next chat turn takes the notes and puts them in front of the user's message.
 
 The rows are stored as the mapping produced them, before names are matched to the system, so a
 corrected value is matched again like any other. A cell that could not be read keeps its
@@ -17,37 +25,53 @@ Stored JSON:
 - mapping: {"rule": Mapping, "source_filename", "part", "parts", "shown": [MappingShown]}
 - rows: [{"row", "values": {key: text | None}, "errors": {key: message}}]
 - validation: {"issues", "lookups", "checked", "created", "updated", "updated_keys",
-  "preview_rows", "total_amount", "skipped", "applied_fixes", "output_file": FileRef}
+  "preview_rows", "total_amount", "skipped", "applied_fixes", "output_file": FileRef,
+  "notes": [note for the model]}
+- result: committed {"created", "updated", "committed_at", "committed_by"}; failed
+  {"errors": [RowError]} (rejected) or {"unknown": true} (no answer)
 """
 
 import hashlib
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from enum import StrEnum
 from pathlib import PurePath
 from typing import Any, cast
 
 import anyio
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.clients.backend import BackendClient
+from app.clients.backend import BackendClient, BackendError, BackendUnavailable
 from app.core.security import CurrentUser
 from app.excel.mapping import Mapped, Mapping, MappingError, apply, check, placeholders, read
 from app.excel.normalize import BadValue
 from app.excel.reader import Sheet
 from app.excel.templates import MAX_ROWS, TEMPLATES, ImportKind, Reference, Template
-from app.excel.validate import Row, RowError, Validation, duplicates, validate
+from app.excel.validate import (
+    Row,
+    RowError,
+    Validation,
+    duplicates,
+    import_body,
+    row_errors,
+    validate,
+)
 from app.excel.writer import XLSX_MIME, write_template
 from app.files.storage import FileStore, output_path
+from app.imports.fixes import find_fixes
 from app.models import ImportJob, StoredFile
+from app.repositories import import_jobs
 from app.schemas.files import FileRef
 from app.schemas.import_job import AppliedFix, DryRunOut, ImportJobOut, MappingShown, TableColumn
 
 PREVIEW_ROWS = 5
 SOURCE_NAME = 200  # characters of the source file's name kept in the output's name
 MAX_ISSUES = 50  # listed on the card; issue_count gives the rest
-FROZEN = ("committing", "committed")  # an uploaded job is never changed again
+MAX_NOTED = 20  # rejected rows in a note for the model
 
 AMOUNT: dict[ImportKind, str] = {
     "projects": "nilai_pekerjaan",
@@ -98,6 +122,19 @@ MATCHED: dict[Reference, str] = {
 
 class JobError(Exception):
     """A job cannot be changed as asked; the message says why."""
+
+
+class JobConflict(JobError):
+    """The job's status does not allow it: uploaded, being uploaded, or rows still to fix."""
+
+
+class Outcome(StrEnum):
+    """How an upload ended."""
+
+    COMMITTED = "committed"  # imported
+    CHANGED = "changed"  # the check again differs from the card the user confirmed: not sent
+    REJECTED = "rejected"  # the backend refused the rows (422): nothing saved
+    UNKNOWN = "unknown"  # no answer: the rows may or may not have been saved
 
 
 @dataclass(frozen=True)
@@ -195,12 +232,38 @@ async def patch_job(
     patches: Sequence[Patch] = (),
     replacements: Sequence[Replacement] = (),
     removals: Iterable[int] = (),
+    *,
+    from_card: bool = False,
 ) -> tuple[Validation, list[AppliedFix]]:
     """Correct cells, replace a value in every row that has it, or leave rows out; then check
-    the job again. Nothing is changed when any part of it cannot be done (raises JobError)."""
-    if job.status in FROZEN:
-        raise JobError("Job ini sudah diupload, jadi tidak bisa diubah lagi.")
-    template = TEMPLATES[kind_of(job)]
+    the job again. Nothing is changed when any part of it cannot be done (raises JobError).
+    from_card: the user pressed a fix button, so the model is told at its next turn."""
+    try:
+        _check_not_frozen(job)
+        template = TEMPLATES[kind_of(job)]
+        rows, fixes = _patched(template, job, patches, replacements, removals)
+        validation, report = await _check(backend, user.token, template, rows)
+    except (JobError, BackendError):
+        # Nothing was changed; end the transaction all the same. It holds the job's row lock
+        # (import_jobs.get_in_conversation), which a chat turn would keep until its end.
+        await session.commit()
+        raise
+    note = None
+    if from_card:
+        changed = [f"baris {fix.row}: {fix.description}" for fix in fixes]
+        note = ("diperbaiki user lewat tombol di kartu", {"perubahan": changed})
+    await _save_check(session, store, job, template, validation, report, rows, fixes, note)
+    return validation, fixes
+
+
+def _patched(
+    template: Template,
+    job: ImportJob,
+    patches: Sequence[Patch],
+    replacements: Sequence[Replacement],
+    removals: Iterable[int],
+) -> tuple[list[dict[str, Any]], list[AppliedFix]]:
+    """The job's rows with the changes made, and what was changed (raises JobError)."""
     mapping = Mapping.model_validate(job.mapping["rule"])
     items = {
         item["row"]: {
@@ -240,26 +303,242 @@ async def patch_job(
         raise JobError("Semua baris dikeluarkan: tidak ada yang tersisa untuk diimport")
     patched = [AppliedFix(row=row, description=", ".join(t)) for row, t in changes.items()]
     fixes = patched + fixes
-    rows = sorted(items.values(), key=lambda item: item["row"])
+    return sorted(items.values(), key=lambda item: item["row"]), fixes
 
-    validation, report = await _check(backend, user.token, template, rows)
+
+async def begin_commit(session: AsyncSession, job: ImportJob) -> str:
+    """Mark the job as being uploaded; its status before. The caller holds the job's row lock
+    (import_jobs.get_owned), so of two clicks on the button only one gets past this."""
+    _check_not_frozen(job)
+    report = job.validation
+    if report["issues"] or report["created"] is None:
+        raise JobConflict(
+            "Masih ada baris yang perlu diperbaiki. Upload setelah semua baris lolos."
+        )
+    previous = job.status
+    job.status = "committing"
+    await session.commit()
+    return previous
+
+
+async def commit_job(
+    session: AsyncSession,
+    store: FileStore,
+    backend: BackendClient,
+    user: CurrentUser,
+    job: ImportJob,
+    previous: str,
+) -> Outcome:
+    """Upload a job after begin_commit: check it again, then import its rows for real.
+
+    The check runs again because time has passed since the user saw the card: the master data
+    may have changed, or a record the rows would create may now exist and would be overwritten.
+    When the result differs from what the card showed, nothing is sent; the card is updated
+    instead (CHANGED) and the user looks again. The backend imports all rows or none. Raises
+    BackendError when the check or the import failed without importing anything; the job is
+    then as it was."""
+    template = TEMPLATES[kind_of(job)]
+    shown = job.validation
+    try:
+        validation, report = await _check(backend, user.token, template, job.rows)
+        if not validation.ok or _counts(report) != _counts(shown):
+            note = ("upload dibatalkan: cek ulang berbeda dari kartu yang dilihat user", {})
+            await _save_check(session, store, job, template, validation, report, note=note)
+            return Outcome.CHANGED
+        # Read before the import: once it answers, nothing may be awaited before the result
+        # is stored (a cancelled request would leave the job "committing", though imported).
+        uploader = await _user_name(backend, user)
+    except BaseException:
+        await _set_status(session, job, previous)
+        raise
+
+    try:
+        data = await backend.post(
+            f"/api{template.path}", user.token, json=import_body(template, validation.rows)
+        )
+    except BackendUnavailable:
+        await _unknown(session, job, template)
+        return Outcome.UNKNOWN
+    except BackendError as exc:
+        if exc.status_code != 422 or not exc.errors:
+            await _set_status(session, job, previous)  # it answered: nothing was saved
+            raise
+        rejected = row_errors(exc)
+        job.status = "failed"
+        job.result = {"errors": [asdict(error) for error in rejected]}
+        problems = [
+            {"baris": e.row, "kolom": e.field, "pesan": e.message} for e in rejected[:MAX_NOTED]
+        ]
+        _note(job, "upload ditolak sistem, tidak ada yang disimpan", {"masalah": problems})
+        await _commit_shielded(session)
+        return Outcome.REJECTED
+    except BaseException:  # cancelled while waiting for the answer
+        await _unknown(session, job, template)
+        raise
+
+    now = datetime.now(UTC)
+    created, updated = int(data["created"]), int(data["updated"])
+    job.status = "committed"
+    job.committed_at = now
+    job.result = {
+        "created": created,
+        "updated": updated,
+        "committed_at": now.isoformat(),
+        "committed_by": uploader,
+    }
+    _note(job, "diupload user ke sistem", {"dibuat": created, "diperbarui": updated})
+    await _commit_shielded(session)
+    return Outcome.COMMITTED
+
+
+async def take_notes(session: AsyncSession, conversation_id: uuid.UUID) -> list[dict[str, Any]]:
+    """What the user did on the conversation's cards since the model last saw its jobs, taken
+    off the jobs. The caller puts it in front of the user's next message and commits both."""
+    notes: list[dict[str, Any]] = []
+    for job in await import_jobs.with_notes(session, conversation_id):
+        notes += job.validation["notes"]
+        job.validation = {k: v for k, v in job.validation.items() if k != "notes"}
+    return notes
+
+
+async def refresh_cards(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """The shown messages with every card showing its job as it is now. A card is stored as
+    the job was when the answer was written, but a fix button or an upload changes the job
+    later; a reload must show that. A card whose job is gone keeps what it showed."""
+    ids = {
+        part["job"]["id"]
+        for message in messages
+        for part in message.get("parts") or []
+        if part.get("type") == "import_proposal"
+    }
+    if not ids:
+        return messages
+    found = await import_jobs.of_conversation(
+        session, user_id, conversation_id, [uuid.UUID(i) for i in ids]
+    )
+    current = {str(job.id): job_out(job).model_dump(mode="json") for job in found}
+
+    def fresh(part: dict[str, Any]) -> dict[str, Any]:
+        if part.get("type") != "import_proposal" or part["job"]["id"] not in current:
+            return part
+        return part | {"job": current[part["job"]["id"]]}
+
+    return [
+        message | {"parts": [fresh(part) for part in message["parts"]]}
+        if message.get("parts")
+        else message
+        for message in messages
+    ]
+
+
+def _check_not_frozen(job: ImportJob) -> None:
+    if job.status == "committed":
+        raise JobConflict("Job ini sudah diupload, jadi tidak bisa diubah atau diupload lagi.")
+    if job.status == "committing":
+        raise JobConflict("Job ini sedang diupload. Tunggu sampai selesai.")
+
+
+def _counts(report: dict[str, Any]) -> tuple[Any, ...]:
+    """What the card told the user an upload would do."""
+    return report["created"], report["updated"], report["updated_keys"]
+
+
+async def _save_check(
+    session: AsyncSession,
+    store: FileStore,
+    job: ImportJob,
+    template: Template,
+    validation: Validation,
+    report: dict[str, Any],
+    rows: list[dict[str, Any]] | None = None,
+    applied: Sequence[AppliedFix] = (),
+    note: tuple[str, dict[str, Any]] | None = None,
+) -> None:
+    """Store a new check of the job (and its rows, when they changed): the report, the file
+    written again, status validated. A failed upload's rejection no longer applies."""
     kept = job.validation
-    applied = [*kept.get("applied_fixes", []), *(fix.model_dump() for fix in fixes)]
     stored, new = await _write(store, session, job, template, validation)
     try:
         if new:
             session.add(stored)
             await session.flush()
-        job.rows = rows
-        job.validation = report | {"skipped": kept.get("skipped", []), "applied_fixes": applied}
+        if rows is not None:
+            job.rows = rows
+        carried = {
+            "skipped": kept.get("skipped", []),
+            "applied_fixes": [*kept.get("applied_fixes", []), *(a.model_dump() for a in applied)],
+        }
+        if "notes" in kept:
+            carried["notes"] = kept["notes"]
+        job.validation = report | carried
         job.status = "validated"
+        job.result = None
         _attach(job, stored)
+        if note is not None:
+            action, details = note
+            _note(job, action, details | _state(job))
         await session.commit()
     except BaseException:
         if new:
             store.delete(stored.storage_path)
         raise
-    return validation, fixes
+
+
+def _state(job: ImportJob) -> dict[str, Any]:
+    """The job's counts, for a note."""
+    report = job.validation
+    state: dict[str, Any] = {
+        "baris": len(job.rows),
+        "perlu_diperbaiki": len({issue["row"] for issue in report["issues"]}),
+    }
+    if report["created"] is not None:
+        state["cek_sistem"] = {"baru": report["created"], "diperbarui": report["updated"]}
+    return state
+
+
+def _note(job: ImportJob, action: str, details: dict[str, Any]) -> None:
+    """Leave a note for the model: what the user did on the card (take_notes)."""
+    note = {"job_id": str(job.id), "template": job.kind, "aksi": action, **details}
+    job.validation = job.validation | {"notes": [*job.validation.get("notes", []), note]}
+
+
+async def _user_name(backend: BackendClient, user: CurrentUser) -> str:
+    """The name the card shows as the uploader; the email when the profile cannot be read."""
+    try:
+        me = await backend.get("/api/me", user.token)
+    except BackendError:
+        return user.email
+    name = me.get("full_name") if isinstance(me, dict) else None
+    return name.strip() if isinstance(name, str) and name.strip() else user.email
+
+
+async def _unknown(session: AsyncSession, job: ImportJob, template: Template) -> None:
+    """The import got no answer: maybe saved, maybe not. The job may be uploaded again, but
+    the user is told to look first (for transactions, uploading twice inserts twice)."""
+    job.status = "failed"
+    job.result = {"unknown": True}
+    advice = f"minta user memeriksa halaman {template.label} sebelum mengupload lagi"
+    _note(job, "upload tanpa jawaban dari sistem: belum pasti datanya masuk", {"saran": advice})
+    await _commit_shielded(session)
+
+
+async def _set_status(session: AsyncSession, job: ImportJob, status: str) -> None:
+    """Put the job back to a status after a failure, whatever the session went through."""
+    with anyio.CancelScope(shield=True):
+        await session.rollback()
+        await session.execute(update(ImportJob).where(ImportJob.id == job.id).values(status=status))
+        await session.commit()
+
+
+async def _commit_shielded(session: AsyncSession) -> None:
+    """Commit even when the request is being cancelled: what the backend did is recorded."""
+    with anyio.CancelScope(shield=True):
+        await session.commit()
 
 
 def kind_of(job: ImportJob) -> ImportKind:
@@ -296,6 +575,8 @@ def job_out(job: ImportJob) -> ImportJobOut:
             "dry_run": dry_run,
             "total_amount": report["total_amount"],
             "output_file": report.get("output_file"),
+            "result": job.result if job.status == "committed" else None,
+            "errors": (job.result or {}).get("errors", []) if job.status == "failed" else [],
         }
     )
 
@@ -405,8 +686,12 @@ async def _check(
     validation = await validate(backend, token, template, rows, errors)
     amount = AMOUNT[template.kind]
     amounts = [_decimal(row.values.get(amount)) for row in validation.rows]
+    found = find_fixes(template, validation)
     report = {
-        "issues": [asdict(error) | {"fix": None} for error in validation.errors],
+        "issues": [
+            asdict(error) | {"fix": found.get((error.row, error.field))}
+            for error in validation.errors
+        ],
         "lookups": [asdict(lookup) for lookup in validation.lookups],
         "checked": validation.checked,
         "created": validation.created,

@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from app.agent.chat import Turn, run_turn, title_from
-from app.agent.prompts import attachment_note, today_note
+from app.agent.prompts import attachment_note, card_note, today_note
 from app.api.conversations import OwnedConversationDep
 from app.clients.backend import BackendDep
 from app.core.config import SettingsDep
@@ -17,6 +17,7 @@ from app.core.security import UserDep
 from app.db.engine import SessionDep
 from app.db.readonly import ReadOnlyDBDep
 from app.files.storage import FileStoreDep
+from app.imports import jobs
 from app.llm.client import AnthropicDep
 from app.models import Message
 from app.repositories import conversations, files, messages
@@ -47,6 +48,9 @@ async def start_turn(
         await session.rollback()  # the lock too
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=ATTACHMENT_GONE)
     refs = [FileRef.of(stored) for stored in attached]
+    # What the user did on the cards since the last answer; taken off the jobs in this same
+    # transaction, so it reaches the model once.
+    notes = await jobs.take_notes(session, conversation.id)
 
     seq = await messages.next_seq(session, conversation.id)
     user_message = Message(
@@ -56,6 +60,7 @@ async def start_turn(
         kind="user",
         api_content=[
             today_note(),
+            *([card_note(notes)] if notes else []),
             *(attachment_note(ref) for ref in refs),
             {"type": "text", "text": body.message},
         ],

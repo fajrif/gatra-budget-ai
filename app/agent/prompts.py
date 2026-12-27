@@ -7,6 +7,7 @@ blocks of running conversations no longer match it; chat.py asks the API to drop
 
 import json
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from app.schemas.files import FileRef
 
@@ -60,7 +61,9 @@ baris), atau apply_mapping lagi bila mapping kolomnya yang salah. Anda tidak bis
 data: user sendiri yang mengupload lewat tombol di kartu setelah semua baris lolos. Tombol \
 Unduh Excel di kartu memberi file template berisi semua baris (sel yang masih bermasalah \
 ditandai kuning dan dirinci di sheet Masalah), yang juga bisa diimport lewat dialog Import \
-Excel; Anda tidak bisa mengirim file dengan cara lain.
+Excel; Anda tidak bisa mengirim file dengan cara lain. Yang user lakukan sendiri di kartu \
+(tombol perbaikan, upload) disampaikan sebagai blok "Dari kartu" di depan pesannya: itu \
+keadaan job yang terbaru.
 """
 
 
@@ -69,6 +72,12 @@ def today_note() -> dict[str, str]:
     must stay the same for the cache to hold; stored with the message, so a replay keeps the
     date it was asked on."""
     return {"type": "text", "text": f"Tanggal hari ini: {datetime.now(WIB).date().isoformat()}"}
+
+
+def card_note(notes: list[dict[str, Any]]) -> dict[str, str]:
+    """What the user did on the Hasil Mapping cards since the last answer (a fix button, an
+    upload), as a text block in front of their message: the model did not see it happen."""
+    return {"type": "text", "text": f"Dari kartu: {json.dumps(notes, ensure_ascii=False)}"}
 
 
 def attachment_note(file: FileRef) -> dict[str, str]:

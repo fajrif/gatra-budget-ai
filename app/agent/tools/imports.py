@@ -7,8 +7,8 @@ a "Hasil Mapping" card (event import_proposal) and gives the model a summary: co
 values matched on their own, and the problems grouped, not one line per row.
 
 Neither tool writes business data: the rows go to the backend only as a dry run. Uploading is
-the user's own action, on the card; so is downloading the rows as a template file, which code
-writes after every check (jobs.py).
+the user's own action, on the card (app/api/import_jobs.py); so are the fix buttons, and
+downloading the rows as a template file, which code writes after every check (jobs.py).
 """
 
 import uuid
@@ -32,9 +32,9 @@ MAX_GROUPS = 20  # problem groups in a summary
 MAX_LISTED = 10  # skipped rows, updated keys, auto-matched values in a summary
 MAX_UNKNOWN = 30  # values per column the system does not know, in a summary
 CARD = (
-    "Kartu Hasil Mapping sudah tampil di chat: daftar mapping, contoh baris, masalah per baris, "
-    "dan tombol Unduh Excel serta Upload ke Sistem. Jangan ulangi isinya; jelaskan intinya dan "
-    "tanyakan yang perlu diputuskan user."
+    "Kartu Hasil Mapping sudah tampil di chat: daftar mapping, contoh baris, masalah per baris "
+    "(yang sarannya hanya satu punya tombol perbaikan), dan tombol Unduh Excel serta Upload ke "
+    "Sistem. Jangan ulangi isinya; jelaskan intinya dan tanyakan yang perlu diputuskan user."
 )
 
 _KIND_WORDS = {

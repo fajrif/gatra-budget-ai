@@ -23,6 +23,7 @@ from tests.auth import SECRET, bearer, make_token
 from tests.fake_backend import FakeBackend
 from tests.fake_claude import FakeClaude
 from tests.fake_readonly import FakeReadOnlyDB
+from tests.import_setup import conversation, ctx, source  # noqa: F401 (fixtures)
 
 # Tests must not depend on the developer's .env. Environment variables beat .env,
 # so these values win during pytest even when .env holds other ones.

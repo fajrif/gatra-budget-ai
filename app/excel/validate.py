@@ -21,7 +21,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from typing import Literal
+from typing import Any, Literal
 
 from app.clients.backend import BackendClient, BackendError
 from app.excel.references import Candidate, Match, References, load_references
@@ -91,6 +91,7 @@ NOT_FOUND: dict[Reference, str] = {
 }
 
 MIN_EXPENSE = Decimal(100_000)  # transactions and operational expenses: more than this
+KLIRING_WITHOUT_DATE = "wajib diisi bila status Kliring"  # tgl_bayar
 
 
 async def validate(
@@ -159,7 +160,7 @@ def resolve_references(
             if match.name is not None:
                 values[key] = match.name
             else:
-                message = NOT_FOUND[reference].format(value) + _suggest(match.candidates)
+                message = not_found(reference, value, match.candidates)
                 errors.append(RowError(row.number, key, message))
         resolved.append(Row(row.number, values))
 
@@ -171,12 +172,14 @@ def resolve_references(
     return resolved, lookups, errors
 
 
-def _suggest(candidates: tuple[Candidate, ...]) -> str:
+def not_found(reference: Reference, value: str, candidates: tuple[Candidate, ...]) -> str:
+    """The problem of a value the system does not have, with what it might have meant."""
+    message = NOT_FOUND[reference].format(value)
     if not candidates:
-        return ""
+        return message
     names = [f"'{c.name}'" for c in candidates]
     listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} atau {names[-1]}"
-    return f"; mungkin maksudnya {listed}"
+    return f"{message}; mungkin maksudnya {listed}"
 
 
 def check_rows(template: Template, rows: Sequence[Row], references: References) -> list[RowError]:
@@ -224,18 +227,16 @@ async def dry_run(
 ) -> DryRun:
     """POST the rows to the import endpoint with ?dry_run=true. A 422 comes back as errors;
     any other failure raises BackendError."""
-    body = {
-        "rows": [
-            {"row": r.number, **{k: r.values.get(k) or "" for k in template.keys}} for r in rows
-        ]
-    }
     try:
         data = await backend.post(
-            f"/api{template.path}", token, json=body, params={"dry_run": "true"}
+            f"/api{template.path}",
+            token,
+            json=import_body(template, rows),
+            params={"dry_run": "true"},
         )
     except BackendError as exc:
         if exc.status_code == 422 and exc.errors:
-            return DryRun(errors=tuple(_row_error(e) for e in exc.errors))
+            return DryRun(errors=row_errors(exc))
         raise
     return DryRun(created=int(data["created"]), updated=int(data["updated"]))
 
@@ -261,6 +262,21 @@ async def existing_keys(
             if number in known:
                 found.append(number)
     return tuple(dict.fromkeys(found))
+
+
+def import_body(template: Template, rows: Iterable[Row]) -> dict[str, Any]:
+    """The JSON of POST /api/<kind>/import: every template column as text, "" when empty, and
+    the source row number, which the backend uses in its errors."""
+    return {
+        "rows": [
+            {"row": r.number, **{k: r.values.get(k) or "" for k in template.keys}} for r in rows
+        ]
+    }
+
+
+def row_errors(exc: BackendError) -> tuple[RowError, ...]:
+    """The row errors of an import's 422."""
+    return tuple(_row_error(error) for error in exc.errors)
 
 
 def _row_error(error: dict[str, object]) -> RowError:
@@ -334,7 +350,7 @@ def _kliring(values: Values, nilai: Decimal | None) -> Iterator[tuple[str, str]]
     tagihan = _date(values.get("tgl_tagihan"))
     bayar = _date(values.get("tgl_bayar"))
     if not values.get("tgl_bayar"):
-        yield "tgl_bayar", "wajib diisi bila status Kliring"
+        yield "tgl_bayar", KLIRING_WITHOUT_DATE
     elif tagihan and bayar and bayar <= tagihan:
         yield "tgl_bayar", "harus setelah tgl_tagihan"
 
