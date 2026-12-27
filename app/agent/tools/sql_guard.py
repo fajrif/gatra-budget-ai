@@ -30,7 +30,12 @@ WRITES = (DML, exp.DDL, exp.Command, exp.Into, exp.Lock)
 
 
 class UnsafeQuery(Exception):
-    """The query is refused; the message tells the model why."""
+    """The query is refused; the message tells the model why. log: the reason without any
+    part of the query, when the message quotes it."""
+
+    def __init__(self, message: str, log: str | None = None) -> None:
+        super().__init__(message)
+        self.log = log or message
 
 
 def guard_select(sql: str, views: Collection[str]) -> str:
@@ -38,7 +43,7 @@ def guard_select(sql: str, views: Collection[str]) -> str:
     try:
         parsed = sqlglot.parse(sql, read="postgres")
     except SqlglotError as exc:
-        raise UnsafeQuery(f"SQL tidak bisa dibaca: {exc}") from exc
+        raise UnsafeQuery(f"SQL tidak bisa dibaca: {exc}", log="SQL tidak bisa dibaca") from exc
     statements = [s for s in parsed if s is not None and not isinstance(s, exp.Semicolon)]
     if len(statements) != 1:
         raise UnsafeQuery("kirim tepat satu query SELECT")
@@ -65,7 +70,8 @@ def _check_tables(query: exp.Expr, views: Collection[str]) -> None:
         allowed = name in views or (name in ctes and not table.db)
         if table.catalog or table.db not in ("", "ai_ro") or name.startswith("pg_") or not allowed:
             raise UnsafeQuery(
-                f"{table.sql(dialect='postgres')} tidak bisa dibaca: pakai view dari describe_views"
+                f"{table.sql(dialect='postgres')} tidak bisa dibaca. View yang ada: "
+                f"{', '.join(sorted(views))} (kolomnya: describe_views)"
             )
 
 
@@ -76,7 +82,10 @@ def _check_functions(query: exp.Expr) -> None:
             raise UnsafeQuery(f"fungsi {name} tidak diizinkan")
     for dot in query.find_all(exp.Dot):
         if isinstance(dot.expression, exp.Func):  # schema.function(): outside the views
-            raise UnsafeQuery(f"fungsi {dot.sql(dialect='postgres')} tidak diizinkan")
+            raise UnsafeQuery(
+                f"fungsi {dot.sql(dialect='postgres')} tidak diizinkan",
+                log="fungsi di luar view tidak diizinkan",
+            )
 
 
 def _cap_limit(query: exp.Select | exp.SetOperation) -> exp.Query:
