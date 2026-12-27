@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.clients.backend import BackendClient, BackendError
 from app.core.security import CurrentUser
 from app.db.readonly import ReadOnlyDB
+from app.excel.templates import ImportKind
 from app.files.attached import AttachedFiles
 
 ToolStatus = Literal["done", "error", "forbidden"]
@@ -32,7 +33,8 @@ class ToolContext:
     """What a handler may use during one turn: the backend (called with the user's own
     token), the read-only database (admin SQL tool), the conversation's files, the AI database
     and the conversation (import jobs), the datasets fetched so far, and the parts it adds to
-    the answer."""
+    the answer. sample_kind: mapping a sample file of the master page's Upload Template, in no
+    conversation (app/agent/sample.py); apply_mapping then maps only to that template."""
 
     backend: BackendClient
     user: CurrentUser
@@ -40,6 +42,7 @@ class ToolContext:
     files: AttachedFiles | None = None
     session: AsyncSession | None = None
     conversation_id: uuid.UUID | None = None
+    sample_kind: ImportKind | None = None
     call_id: str = ""  # the tool call being run (set by run_tool)
     datasets: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     parts: list[dict[str, Any]] = field(default_factory=list)

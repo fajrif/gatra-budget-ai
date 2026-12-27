@@ -31,6 +31,7 @@ CHANGED = (
     "diperbarui: periksa lagi sebelum mengupload."
 )
 REJECTED = "Upload ditolak oleh sistem. Tidak ada data yang disimpan."
+SAMPLE = "File contoh dari halaman Template Mapping hanya dipakai untuk menyimpan template."
 UNKNOWN = (
     "Sistem tidak menjawab saat upload, jadi belum pasti datanya sudah masuk. Periksa halaman "
     "{page} sebelum mengupload lagi."
@@ -98,6 +99,8 @@ async def commit_job(
 ) -> ImportJobOut | JSONResponse:
     """ "Upload ke Sistem": import the job's rows through the backend, as the user."""
     job = await _owned(session, user, job_id, lock=True)
+    if job.conversation_id is None:  # a sample of the master page (app/agent/sample.py)
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=SAMPLE)
     try:
         previous = await jobs.begin_commit(session, job)
     except jobs.JobError as exc:

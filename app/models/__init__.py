@@ -10,7 +10,8 @@ the string foreign keys ("conversations.id") need.
 from app.models.base import Base
 from app.models.conversation import Conversation
 from app.models.import_job import ImportJob
+from app.models.import_mapping import ImportMapping
 from app.models.message import Message
 from app.models.stored_file import StoredFile
 
-__all__ = ["Base", "Conversation", "ImportJob", "Message", "StoredFile"]
+__all__ = ["Base", "Conversation", "ImportJob", "ImportMapping", "Message", "StoredFile"]

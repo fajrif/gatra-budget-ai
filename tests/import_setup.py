@@ -67,6 +67,7 @@ JOB_KEYS = {
     "output_file",
     "result",
     "errors",
+    "template",
 }
 
 

@@ -5,6 +5,7 @@ parsing and error mapping are part of the test.
 """
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 import httpx2
@@ -32,7 +33,8 @@ def _block(
 
 class FakeClaude:
     def __init__(self) -> None:
-        self.responses: list[httpx2.Response] = []
+        # A callable answers from the request: a tool input that needs an id made meanwhile.
+        self.responses: list[httpx2.Response | Callable[[httpx2.Request], httpx2.Response]] = []
         self.requests: list[httpx2.Request] = []
 
     def answer(self, *chunks: str, stop_reason: str = "end_turn") -> None:
@@ -49,6 +51,19 @@ class FakeClaude:
         deltas = [{"type": "input_json_delta", "partial_json": json.dumps(tool_input)}]
         before = [({"type": "text", "text": ""}, [{"type": "text_delta", "text": text}])]
         self._queue(block, deltas, "tool_use", before if text else [])
+
+    def call_tool_from(
+        self, name: str, make_input: Callable[[dict[str, Any]], dict[str, Any]]
+    ) -> None:
+        """Queue a tool call whose input is made from the request's JSON body when it comes."""
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            self.call_tool(name, make_input(json.loads(request.content)))
+            response = self.responses.pop()  # the one call_tool just queued
+            assert isinstance(response, httpx2.Response)
+            return response
+
+        self.responses.append(respond)
 
     def _queue(
         self,
@@ -107,7 +122,8 @@ class FakeClaude:
     def client(self) -> AsyncAnthropic:
         def handle(request: httpx2.Request) -> httpx2.Response:
             self.requests.append(request)
-            return self.responses.pop(0)
+            response = self.responses.pop(0)
+            return response(request) if callable(response) else response
 
         http = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
         # max_retries=0: a queued error is answered once, not retried by the SDK.

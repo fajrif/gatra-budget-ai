@@ -22,7 +22,9 @@ Every check also writes the job's rows as an import template file (writer.py), t
 cells that still have a problem marked.
 
 Stored JSON:
-- mapping: {"rule": Mapping, "source_filename", "part", "parts", "shown": [MappingShown]}
+- mapping: {"rule": Mapping, "source_filename", "part", "parts", "shown": [MappingShown],
+  "headers": [{"column", "name"}] (the header row, for saving it as a template),
+  "template": {"id", "name", "differences"} (made with, or saved as, a template mapping)}
 - rows: [{"row", "values": {key: text | None}, "errors": {key: message}}]
 - validation: {"issues", "lookups", "checked", "created", "updated", "updated_keys",
   "preview_rows", "total_amount", "skipped", "applied_fixes", "output_file": FileRef,
@@ -158,19 +160,23 @@ async def create_jobs(
     store: FileStore,
     backend: BackendClient,
     user: CurrentUser,
-    conversation_id: uuid.UUID,
+    conversation_id: uuid.UUID | None,
     source: StoredFile,
     sheet: Sheet,
     template: Template,
     mapping: Mapping,
+    template_ref: dict[str, Any] | None = None,
 ) -> list[tuple[ImportJob, Validation]]:
-    """Map the sheet, check its rows and store them as jobs (raises MappingError)."""
+    """Map the sheet, check its rows and store them as jobs (raises MappingError).
+    conversation_id None: a sample file of the master page's Upload Template, in no chat.
+    template_ref: the template mapping it was made with."""
     check(template, mapping)
     mapped = apply(sheet, template, mapping)
     if not mapped.rows:
         raise MappingError(f"Tidak ada baris data di sheet {sheet.name} dengan mapping ini")
     rule = mapping.model_copy(update={"sheet": sheet.name}).model_dump(mode="json")
     shown = [item.model_dump() for item in shown_mapping(template, mapping, mapped)]
+    headers = [{"column": letter, "name": name} for letter, name in mapped.names.items()]
 
     parts = [mapped.rows[i : i + MAX_ROWS] for i in range(0, len(mapped.rows), MAX_ROWS)]
     errors = list(mapped.errors)
@@ -199,7 +205,9 @@ async def create_jobs(
                 "part": index + 1,
                 "parts": len(parts),
                 "shown": shown,
-            },
+                "headers": headers,
+            }
+            | ({"template": template_ref} if template_ref else {}),
             rows=_stored(part, [e for e in errors if e.row in numbers]),
         )
         validation, report = await _check(backend, user.token, template, job.rows)
@@ -347,7 +355,7 @@ async def commit_job(
             return Outcome.CHANGED
         # Read before the import: once it answers, nothing may be awaited before the result
         # is stored (a cancelled request would leave the job "committing", though imported).
-        uploader = await _user_name(backend, user)
+        uploader = await user_name(backend, user)
     except BaseException:
         await _set_status(session, job, previous)
         raise
@@ -369,7 +377,7 @@ async def commit_job(
         problems = [
             {"baris": e.row, "kolom": e.field, "pesan": e.message} for e in rejected[:MAX_NOTED]
         ]
-        _note(job, "upload ditolak sistem, tidak ada yang disimpan", {"masalah": problems})
+        add_note(job, "upload ditolak sistem, tidak ada yang disimpan", {"masalah": problems})
         await _commit_shielded(session)
         return Outcome.REJECTED
     except BaseException:  # cancelled while waiting for the answer
@@ -386,7 +394,7 @@ async def commit_job(
         "committed_at": now.isoformat(),
         "committed_by": uploader,
     }
-    _note(job, "diupload user ke sistem", {"dibuat": created, "diperbarui": updated})
+    add_note(job, "diupload user ke sistem", {"dibuat": created, "diperbarui": updated})
     await _commit_shielded(session)
     return Outcome.COMMITTED
 
@@ -481,7 +489,7 @@ async def _save_check(
         _attach(job, stored)
         if note is not None:
             action, details = note
-            _note(job, action, details | _state(job))
+            add_note(job, action, details | _state(job))
         await session.commit()
     except BaseException:
         if new:
@@ -501,13 +509,13 @@ def _state(job: ImportJob) -> dict[str, Any]:
     return state
 
 
-def _note(job: ImportJob, action: str, details: dict[str, Any]) -> None:
+def add_note(job: ImportJob, action: str, details: dict[str, Any]) -> None:
     """Leave a note for the model: what the user did on the card (take_notes)."""
     note = {"job_id": str(job.id), "template": job.kind, "aksi": action, **details}
     job.validation = job.validation | {"notes": [*job.validation.get("notes", []), note]}
 
 
-async def _user_name(backend: BackendClient, user: CurrentUser) -> str:
+async def user_name(backend: BackendClient, user: CurrentUser) -> str:
     """The name the card shows as the uploader; the email when the profile cannot be read."""
     try:
         me = await backend.get("/api/me", user.token)
@@ -523,7 +531,7 @@ async def _unknown(session: AsyncSession, job: ImportJob, template: Template) ->
     job.status = "failed"
     job.result = {"unknown": True}
     advice = f"minta user memeriksa halaman {template.label} sebelum mengupload lagi"
-    _note(job, "upload tanpa jawaban dari sistem: belum pasti datanya masuk", {"saran": advice})
+    add_note(job, "upload tanpa jawaban dari sistem: belum pasti datanya masuk", {"saran": advice})
     await _commit_shielded(session)
 
 
@@ -577,6 +585,7 @@ def job_out(job: ImportJob) -> ImportJobOut:
             "output_file": report.get("output_file"),
             "result": job.result if job.status == "committed" else None,
             "errors": (job.result or {}).get("errors", []) if job.status == "failed" else [],
+            "template": job.mapping.get("template"),
         }
     )
 

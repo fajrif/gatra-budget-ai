@@ -9,6 +9,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from app.models import ImportMapping
 from app.schemas.files import FileRef
 
 WIB = timezone(timedelta(hours=7), "WIB")  # Asia/Jakarta, which has no daylight saving
@@ -64,6 +65,20 @@ ditandai kuning dan dirinci di sheet Masalah), yang juga bisa diimport lewat dia
 Excel; Anda tidak bisa mengirim file dengan cara lain. Yang user lakukan sendiri di kartu \
 (tombol perbaikan, upload) disampaikan sebagai blok "Dari kartu" di depan pesannya: itu \
 keadaan job yang terbaru.
+
+Template mapping adalah cara memetakan suatu format file yang sudah disimpan user. Pesan user \
+bisa diawali baris "Template mapping: {...}" untuk tiap template yang ia sebut dengan @. Bila ada \
+dan filenya sudah dilampirkan (di pesan ini atau sebelumnya), langsung panggil apply_template \
+dengan mapping_id dan file_id, tanpa inspect_file dan apply_mapping; bila belum ada file, minta \
+user melampirkannya. Bila inspect_file menemukan template_tersimpan sementara user tidak menyebut \
+template, jangan langsung memakainya dan jangan memanggil apply_mapping dulu: tanyakan, misalnya \
+"Format file ini sudah pernah diupload sebelumnya dan cocok dengan template X. Apakah Anda ingin \
+saya memetakannya dengan template itu?". Tanyakan hanya itu (pertanyaan lain menunggu hasil \
+pemetaannya), lalu tunggu jawabannya. Bila user setuju pakai apply_template; bila menolak, \
+petakan dengan apply_mapping. Bila apply_template menolak karena format file berubah, jelaskan \
+bedanya lalu petakan ulang dengan apply_mapping; hasilnya bisa disimpan user sebagai template \
+baru dengan nama lain lewat tombol di kartu. Sebutkan perbedaan dan nilai_tetap dari hasil \
+apply_template agar user bisa memastikannya.
 """
 
 
@@ -78,6 +93,13 @@ def card_note(notes: list[dict[str, Any]]) -> dict[str, str]:
     """What the user did on the Hasil Mapping cards since the last answer (a fix button, an
     upload), as a text block in front of their message: the model did not see it happen."""
     return {"type": "text", "text": f"Dari kartu: {json.dumps(notes, ensure_ascii=False)}"}
+
+
+def mapping_note(mapping: ImportMapping) -> dict[str, str]:
+    """A template mapping the user named with @ in their message, as a text block in front of
+    it. Its name is the user's own words, so it goes in quoted by json.dumps, like a file name."""
+    details = {"mapping_id": str(mapping.id), "nama": mapping.name, "template": mapping.kind}
+    return {"type": "text", "text": f"Template mapping: {json.dumps(details, ensure_ascii=False)}"}
 
 
 def attachment_note(file: FileRef) -> dict[str, str]:

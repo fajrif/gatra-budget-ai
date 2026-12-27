@@ -1,10 +1,12 @@
-"""The conversion tools: apply_mapping and patch_rows.
+"""The conversion tools: apply_mapping, apply_template and patch_rows.
 
 The model plans; code converts. apply_mapping takes the model's mapping (which column of the
 file fills which template column) and applies it to every row, checks the rows and stores them
-as an import job; patch_rows corrects a job with what the user answered. Each shows the job as
-a "Hasil Mapping" card (event import_proposal) and gives the model a summary: counts, the
-values matched on their own, and the problems grouped, not one line per row.
+as an import job; apply_template does the same with a saved template mapping instead of a
+plan (app/imports/mappings.py); patch_rows corrects a job with what the user answered. Each
+shows the job as a "Hasil Mapping" card (event import_proposal) and gives the model a
+summary: counts, the values matched on their own, and the problems grouped, not one line per
+row.
 
 Neither tool writes business data: the rows go to the backend only as a dry run. Uploading is
 the user's own action, on the card (app/api/import_jobs.py); so are the fix buttons, and
@@ -24,9 +26,9 @@ from app.excel.templates import TEMPLATES, ImportKind, Reference
 from app.excel.templates import Field as TemplateField
 from app.excel.validate import Validation
 from app.files.storage import FileStore
-from app.imports import jobs
+from app.imports import jobs, mappings
 from app.models import ImportJob
-from app.repositories import import_jobs
+from app.repositories import import_jobs, import_mappings
 
 MAX_GROUPS = 20  # problem groups in a summary
 MAX_LISTED = 10  # skipped rows, updated keys, auto-matched values in a summary
@@ -85,8 +87,10 @@ def template_guide() -> str:
     return "\n".join(lines)
 
 
-def _scope(ctx: ToolContext) -> tuple[AsyncSession, uuid.UUID, FileStore]:
-    if ctx.session is None or ctx.conversation_id is None or ctx.files is None:
+def _scope(ctx: ToolContext) -> tuple[AsyncSession, uuid.UUID | None, FileStore]:
+    """The session, the conversation (None only for a sample file) and the file store."""
+    in_chat = ctx.conversation_id is not None or ctx.sample_kind is not None
+    if ctx.session is None or ctx.files is None or not in_chat:
         raise ToolError("Konversi ke template tidak tersedia di sini")
     return ctx.session, ctx.conversation_id, ctx.files.store
 
@@ -187,6 +191,8 @@ class ApplyMappingInput(Mapping):
 
 async def apply_mapping(ctx: ToolContext, args: ApplyMappingInput) -> dict[str, Any]:
     session, conversation_id, store = _scope(ctx)
+    if ctx.sample_kind is not None and args.template != ctx.sample_kind:
+        raise ToolError(f"Petakan ke template {ctx.sample_kind}: itu yang dipilih user")
     stored, sheets = await open_file(ctx, args.file_id)
     sheet = find_sheet(sheets, args.sheet)
     mapping = Mapping.model_validate(args.model_dump(exclude={"file_id", "template"}))
@@ -197,16 +203,27 @@ async def apply_mapping(ctx: ToolContext, args: ApplyMappingInput) -> dict[str, 
         )
     except MappingError as exc:
         raise ToolError(str(exc)) from None
+    return _created(ctx, created, show_mapping=True)
+
+
+def _created(
+    ctx: ToolContext,
+    created: list[tuple[ImportJob, Validation]],
+    show_mapping: bool,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Show the new jobs' cards; the model's summary of them."""
     for index, (job, _) in enumerate(created):
-        _show(ctx, job, show_mapping=index == 0)
+        _show(ctx, job, show_mapping=show_mapping and index == 0)
     summaries = [summary(job, validation) for job, validation in created]
     if len(summaries) == 1:
-        return summaries[0] | {"kartu": CARD}
+        return summaries[0] | (extra or {}) | {"kartu": CARD}
     total = sum(item["baris"] for item in summaries)
     return {
         "dipecah": f"{total} baris dibagi menjadi {len(summaries)} job (maks 1000 baris per "
         "import); tiap job punya kartu dan diupload sendiri-sendiri.",
         "jobs": summaries,
+        **(extra or {}),
         "kartu": CARD,
     }
 
@@ -226,6 +243,96 @@ APPLY_MAPPING = Tool(
     input_model=ApplyMappingInput,
     handler=apply_mapping,
     label="Konversi ke template",
+)
+
+
+class ApplyTemplateInput(BaseModel):
+    file_id: FileId
+    mapping_id: uuid.UUID = Field(
+        description="mapping_id dari baris Template mapping di pesan user, atau dari "
+        "template_tersimpan di inspect_file setelah user setuju memakainya."
+    )
+    sheet: str | None = Field(
+        default=None, description="Nama sheet. Kosong: sheet pertama yang cocok dengan template."
+    )
+    year: int | None = Field(
+        default=None,
+        ge=2000,
+        le=2100,
+        description="Tahun untuk periode yang ditulis tanpa tahun, bila file ini memerlukannya.",
+    )
+
+
+NOT_NAMED = (
+    "Template ini belum disebut user di percakapan ini. Pakai template hanya bila user "
+    "menyebutnya dengan @, atau setelah user menyetujui template_tersimpan dari inspect_file."
+)
+GONE = "Template mapping ini sudah dihapus. Petakan dengan apply_mapping."
+CHANGED = (
+    "File ini tidak cocok dengan template {name}: {problem}. Formatnya berubah: jelaskan ke "
+    "user, lalu petakan ulang dengan apply_mapping; hasilnya bisa disimpan user sebagai "
+    "template baru dengan nama lain."
+)
+
+
+async def apply_template(ctx: ToolContext, args: ApplyTemplateInput) -> dict[str, Any]:
+    session, conversation_id, store = _scope(ctx)
+    if conversation_id is None:
+        raise ToolError("Template mapping hanya dipakai di percakapan")
+    if not await import_mappings.usable_in(session, conversation_id, args.mapping_id):
+        raise ToolError(NOT_NAMED)
+    saved = await import_mappings.get(session, args.mapping_id)
+    if saved is None:
+        raise ToolError(GONE)
+    stored, sheets = await open_file(ctx, args.file_id)
+    candidates = [find_sheet(sheets, args.sheet)] if args.sheet else sheets
+    first_problem = None
+    for sheet in candidates:
+        found = mappings.fit(saved, sheet)
+        if isinstance(found, mappings.Fit):
+            break
+        first_problem = first_problem or found
+    else:
+        raise ToolError(CHANGED.format(name=saved.name, problem=first_problem or "sheet kosong"))
+    template = TEMPLATES[mappings.kind_of(saved)]
+    rule = mappings.applied(saved, sheet, found, args.year)
+    ref = mappings.template_ref(saved, found.differences)
+    try:
+        created = await jobs.create_jobs(
+            session,
+            store,
+            ctx.backend,
+            ctx.user,
+            conversation_id,
+            stored,
+            sheet,
+            template,
+            rule,
+            ref,
+        )
+    except MappingError as exc:
+        raise ToolError(f"Template {saved.name}: {exc}") from None
+    await import_mappings.mark_used(session, saved.id)
+    await session.commit()
+    extra: dict[str, Any] = {"template_mapping": saved.name}
+    if found.differences:
+        extra["perbedaan"] = found.differences
+    if fixed := mappings.constants(saved):
+        extra["nilai_tetap"] = fixed
+    return _created(ctx, created, show_mapping=False, extra=extra)
+
+
+APPLY_TEMPLATE = Tool(
+    name="apply_template",
+    description="Seperti apply_mapping, tetapi memakai template mapping yang sudah disimpan "
+    "user, jadi kolomnya tidak perlu dipetakan lagi. Kode memeriksa dulu bahwa header file "
+    "sama dengan template untuk setiap kolom yang dipakai; kolom lain boleh berbeda dan "
+    "dilaporkan sebagai perbedaan. Bila formatnya berubah, tool menolak dan menyebut bedanya. "
+    "Hasilnya seperti apply_mapping (kartu Hasil Mapping, job_id, ringkasan), ditambah "
+    "nilai_tetap: nilai dari template yang dipakai untuk semua baris.",
+    input_model=ApplyTemplateInput,
+    handler=apply_template,
+    label="Memakai template mapping",
 )
 
 
@@ -261,6 +368,8 @@ class PatchRowsInput(BaseModel):
 
 async def patch_rows(ctx: ToolContext, args: PatchRowsInput) -> dict[str, Any]:
     session, conversation_id, store = _scope(ctx)
+    if conversation_id is None:
+        raise ToolError("Perbaikan baris hanya di percakapan")
     job = await import_jobs.get_in_conversation(
         session, ctx.user.user_id, conversation_id, args.job_id
     )

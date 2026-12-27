@@ -77,6 +77,14 @@ class CommitResult(BaseModel):
     committed_by: str  # the uploader's name (the job's owner)
 
 
+class TemplateRef(BaseModel):
+    """The template mapping a job was made with (or saved as), and how its file differs."""
+
+    id: uuid.UUID
+    name: str
+    differences: list[str]
+
+
 class ImportJobOut(BaseModel):
     id: uuid.UUID
     kind: ImportKind
@@ -96,3 +104,4 @@ class ImportJobOut(BaseModel):
     output_file: FileRef | None = None
     result: CommitResult | None = None  # once uploaded
     errors: list[RowError] = []  # the backend's rejection of a failed upload
+    template: TemplateRef | None = None
