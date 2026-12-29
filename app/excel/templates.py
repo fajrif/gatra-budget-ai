@@ -328,8 +328,17 @@ INVOICES = Template(
             False,
             "number",
             20,
-            "hanya untuk Kliring; kosong = sama dengan Nilai; lebih kecil dari Nilai harus "
-            "disertai Jenis Potongan",
+            "tanpa PPN; hanya untuk Kliring; kosong = Nilai dikurangi Nilai PPN; bila masih "
+            "ada selisih harus disertai Jenis Potongan",
+        ),
+        Field(
+            "nilai_ppn",
+            "Nilai PPN",
+            False,
+            "number",
+            20,
+            "hanya untuk Kliring dengan Nilai di bawah 10 juta; kosong = dihitung otomatis "
+            "(11/111 dari Nilai); isi 0 bila tanpa PPN",
         ),
         Field(
             "jenis_potongan",
@@ -337,8 +346,8 @@ INVOICES = Template(
             False,
             "text",
             22,
-            "nama di master potongan (mis. PPh Badan); wajib bila Nilai Penerimaan lebih kecil "
-            "dari Nilai; hanya untuk Kliring",
+            "nama di master potongan (mis. PPh Badan); wajib bila Nilai Penerimaan + Nilai PPN "
+            "lebih kecil dari Nilai; hanya untuk Kliring",
             "PPh Badan",
             reference="deduction_type",
         ),
@@ -355,9 +364,10 @@ INVOICES = Template(
     ),
     rules=(
         "No SP2K harus sudah ada di sistem (import Proyek terlebih dahulu).",
-        "Status Kliring wajib punya Tanggal Bayar; status Submit tidak boleh punya Tanggal Bayar "
-        "dan Nilai Penerimaan.",
-        "Nilai Penerimaan + potongan harus sama dengan Nilai. Selisih dari Excel hanya bisa satu "
+        "Status Kliring wajib punya Tanggal Bayar; status Submit tidak boleh punya Tanggal Bayar, "
+        "Nilai Penerimaan, dan Nilai PPN.",
+        "Nilai Penerimaan + Nilai PPN + potongan harus sama dengan Nilai. Selisih dari Excel "
+        "hanya bisa satu "
         "jenis potongan (kolom Jenis Potongan); potongan lebih dari satu diatur lewat tombol "
         "Kliring di aplikasi.",
         "Jenis Potongan harus sudah ada di Master Potongan.",

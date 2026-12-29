@@ -24,6 +24,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Literal
 
 from app.clients.backend import BackendClient, BackendError
+from app.excel.ppn import PPN_THRESHOLD, inclusive_ppn
 from app.excel.references import Candidate, Match, References, load_references
 from app.excel.templates import MAX_ROWS, Reference, Template
 
@@ -351,6 +352,8 @@ def _invoices(values: Values, references: References) -> Iterator[tuple[str, str
     if status == "Submit":
         if values.get("tgl_bayar"):
             yield "tgl_bayar", "harus kosong bila status Submit"
+        if values.get("nilai_ppn") and _amount(values.get("nilai_ppn")) != 0:
+            yield "nilai_ppn", "hanya diisi bila status Kliring"
         if values.get("nilai_penerimaan") or values.get("jenis_potongan"):
             yield "nilai_penerimaan", "hanya diisi bila status Kliring"
     elif status == "Kliring":
@@ -367,14 +370,29 @@ def _kliring(values: Values, nilai: Decimal | None) -> Iterator[tuple[str, str]]
 
     if nilai is None or nilai <= 0:
         return
+    ppn = _amount(values.get("nilai_ppn")) if values.get("nilai_ppn") else inclusive_ppn(nilai)
+    if ppn is None:
+        return
+    if ppn < 0:
+        yield "nilai_ppn", "tidak boleh negatif"
+        return
+    if ppn > 0 and nilai >= PPN_THRESHOLD:
+        yield "nilai_ppn", "hanya untuk tagihan di bawah Rp 10.000.000"
+        return
     penerimaan = (
-        _amount(values.get("nilai_penerimaan")) if values.get("nilai_penerimaan") else nilai
+        _amount(values.get("nilai_penerimaan")) if values.get("nilai_penerimaan") else nilai - ppn
     )
     if penerimaan is None:
         return
-    gap = _sen(nilai) - _sen(penerimaan)  # the backend compares in sen
+    gap = _sen(nilai) - _sen(penerimaan) - _sen(ppn)  # the backend compares in sen
     if penerimaan < 0:
         yield "nilai_penerimaan", "tidak boleh negatif"
+    elif gap < 0 and ppn > 0 and not values.get("nilai_ppn"):
+        yield (
+            "nilai_penerimaan",
+            f"diisi tanpa PPN (PPN {ppn:.0f}); kosongkan atau kurangi PPN, "
+            "atau isi nilai_ppn 0 bila tanpa PPN",
+        )
     elif gap < 0:
         yield "nilai_penerimaan", "tidak boleh melebihi nilai"
     elif gap > 0 and not values.get("jenis_potongan"):

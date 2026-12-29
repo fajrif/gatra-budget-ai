@@ -140,7 +140,13 @@ async def test_invoices_group_by_payment_month_skips_unpaid_ones(
     output = await run(ctx, "list_invoices", periode_year=2026, group_by="bulan_bayar")
 
     assert output["groups"] == [
-        {"bulan_bayar": "2026-02", "jumlah_baris": 2, "nilai": 200 + 100, "nilai_penerimaan": 298}
+        {
+            "bulan_bayar": "2026-02",
+            "jumlah_baris": 2,
+            "nilai": 200 + 100,
+            "nilai_penerimaan": 298,
+            "nilai_ppn": 0,
+        }
     ]
     assert (output["total_belum_dibayar"], output["total_penerimaan"]) == (300, 298)
     assert "group_by" not in fake_backend.requests[0].url.params
@@ -182,7 +188,7 @@ async def test_no_project_groups_may_arrive_as_null(
 
 def month_row(month: str, **figures: float) -> dict[str, Any]:
     keys = ("pengeluaran", "operasional", "total_pengeluaran", "tagihan", "penerimaan")
-    rest = ("potongan", "manajemen_fee", "selisih")
+    rest = ("ppn", "penerimaan_ppn", "potongan", "manajemen_fee", "selisih")
     return {"month": month, **dict.fromkeys(keys + rest, 0), **figures}
 
 
@@ -221,6 +227,7 @@ async def test_projects_summary_is_totalled_here(
             "total_invoice": 0,
             "total_kliring": 0,
             "total_penerimaan": 0,
+            "total_ppn": 0,
             "total_potongan": 0,
             "total_outstanding": 0,
             "total_manajemen_fee": fee,

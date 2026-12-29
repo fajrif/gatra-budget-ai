@@ -29,7 +29,9 @@ Untuk total per bulan, per jenis atau per proyek, pakai group_by di tool data: j
 menjumlah atau mengelompokkan baris sendiri. Bila jawaban perlu menggabungkan dua angka dari \
 tool berbeda, sebutkan juga kedua angka asalnya.
 
-Invoice berstatus Submit belum dibayar, Kliring sudah dibayar. Pengeluaran terdiri dari \
+Invoice berstatus Submit belum dibayar, Kliring sudah dibayar. Tagihan di bawah Rp 10 juta \
+dibayar termasuk PPN 11% yang disetor Gatra: nilai_ppn terpisah dari penerimaan, dan tidak \
+masuk selisih. Pengeluaran terdiri dari \
 transaksi (pengeluaran proyek) dan beban operasional (pengeluaran kantor tanpa proyek). \
 Untuk memfilter dengan nama (jenis biaya, jenis beban, group proyek), cari dulu id-nya dengan \
 list_master_data atau list_project_groups. Tanggal hari ini ada di awal pesan user: pakai \

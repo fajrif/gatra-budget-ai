@@ -100,6 +100,7 @@ FIELDS: list[dict[str, Any]] = [
     {"key": "tgl_bayar", "column": "F"},
     {"key": "nilai", "column": "C", "fallback": {"column": "E"}},
     {"key": "nilai_penerimaan", "column": "E"},
+    {"key": "nilai_ppn", "constant": "0"},
     {"key": "jenis_potongan", "constant": "PPh Badan", "only_if_short": True},
 ]
 WIDE: dict[str, Any] = {

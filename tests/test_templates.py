@@ -116,12 +116,14 @@ def test_a_filled_template_reads_as_the_import_dialog_reads_it(kind, filename):
     sheet = next(s for s in read_workbook(path.read_bytes(), "xlsx") if s.name == DATA_SHEET)
     template = TEMPLATES[kind]
     header = sheet.rows[0]
-    assert tuple(header) == template.keys
+    # The files predate Nilai PPN; the import dialog reads them without that column.
+    fields = [field for field in template.fields if field.key != "nilai_ppn"]
+    assert tuple(header) == tuple(field.key for field in fields)
 
     rows = [row for row in sheet.rows[1:] if any(value is not None for value in row)]
     assert rows
     for number, row in enumerate(rows, start=2):
-        for col, field in enumerate(template.fields):
+        for col, field in enumerate(fields):
             value = row[col] if col < len(row) else None
             ours = normalize(field, value) or ""
             assert ours == dialog_text(field.key, value), f"row {number}, {field.key}"

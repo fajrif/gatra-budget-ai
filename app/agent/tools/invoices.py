@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from app.agent.tools.common import MAX_ROWS, Month, Year, group_rows, total
 from app.agent.tools.registry import Tool, ToolContext
 
-AMOUNTS = ("nilai", "nilai_penerimaan")  # summed per group
+AMOUNTS = ("nilai", "nilai_penerimaan", "nilai_ppn")  # summed per group
 
 
 class ListInvoicesInput(BaseModel):
@@ -32,7 +32,8 @@ class ListInvoicesInput(BaseModel):
     group_by: Literal["bulan_tagihan", "bulan_bayar", "proyek", "status"] | None = Field(
         default=None,
         description="Kelompokkan: hasil dan dataset-nya menjadi satu baris per kelompok "
-        "(jumlah_baris, total nilai dan nilai_penerimaan). bulan_bayar hanya untuk Kliring.",
+        "(jumlah_baris, total nilai, nilai_penerimaan dan nilai_ppn). "
+        "bulan_bayar hanya untuk Kliring.",
     )
 
 
@@ -45,6 +46,7 @@ async def list_invoices(ctx: ToolContext, args: ListInvoicesInput) -> dict[str, 
         "total_nilai": total(row["nilai"] for row in rows),
         "total_belum_dibayar": total(row["nilai"] for row in rows if row["status"] == "Submit"),
         "total_penerimaan": total(r["nilai_penerimaan"] for r in rows if r["status"] == "Kliring"),
+        "total_ppn": total(r["nilai_ppn"] for r in rows if r["status"] == "Kliring"),
     }
     if args.group_by:
         groups = group_rows(_with_months(rows, args.group_by), args.group_by, *AMOUNTS)
@@ -80,6 +82,7 @@ def _row(invoice: dict[str, Any]) -> dict[str, Any]:
         "tgl_tagihan": invoice["tgl_tagihan"],
         "tgl_bayar": invoice.get("tgl_bayar"),
         "nilai_penerimaan": invoice.get("nilai_penerimaan"),
+        "nilai_ppn": invoice.get("nilai_ppn", 0),
         "metode_pembayaran": invoice["metode_pembayaran"],
         "periode_tagihan": ", ".join(invoice["periode_tagihan"]),  # a table cell is one value
     }
@@ -88,7 +91,8 @@ def _row(invoice: dict[str, Any]) -> dict[str, Any]:
 LIST_INVOICES = Tool(
     name="list_invoices",
     description="Daftar invoice (tagihan): nomor, proyek, nilai, status bayar, tanggal "
-    "tagihan/bayar, nilai penerimaan, metode pembayaran (Kontrak/SPR) dan periode tagihan. "
+    "tagihan/bayar, nilai penerimaan (tanpa PPN), nilai PPN, metode pembayaran (Kontrak/SPR) "
+    "dan periode tagihan. "
     "Hasilnya memuat jumlah dan total yang sudah dihitung; pakai angka itu.",
     input_model=ListInvoicesInput,
     handler=list_invoices,

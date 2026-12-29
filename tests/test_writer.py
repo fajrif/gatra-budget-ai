@@ -65,6 +65,7 @@ def invoice(number: int, **changes: str | None) -> Row:
         "tgl_bayar": "2026-02-20",
         "nilai": "7501266.74",
         "nilai_penerimaan": "7351241.41",
+        "nilai_ppn": "0",
         "jenis_potongan": "PPh Badan",
         "manajemen_fee": "150000",
         "description": None,
@@ -169,7 +170,7 @@ def test_the_dialog_reads_back_the_checked_values() -> None:
     assert data["I2"].value == 7501266.74
     assert data["G2"].data_type == "s"
     assert data["G2"].number_format == "@"
-    assert data["M5"].data_type == "s"  # text, never a formula
+    assert data["N5"].data_type == "s"  # text, never a formula
 
 
 def test_cells_with_a_problem_are_marked() -> None:
@@ -235,7 +236,7 @@ def test_cell_values(type_: str, text: str | None, value: object) -> None:
 def test_characters_a_file_cannot_hold_are_left_out() -> None:
     row = invoice(7, description="baris\x00 satu\x1f")
     data = written(write_template(INVOICES, [row], [], REFERENCES))[DATA_SHEET]
-    assert data["M2"].value == "baris satu"
+    assert data["N2"].value == "baris satu"
 
 
 def test_at_most_one_import_per_file() -> None:

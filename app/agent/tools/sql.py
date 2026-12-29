@@ -121,7 +121,8 @@ RUN_SQL = Tool(
     "(limit_reached: hasil terpotong) dan 5 detik. Hasilnya dataset untuk show_table: count "
     "adalah jumlah baris, rows hanya 50 baris pertama. Uang dalam rupiah. bulan_realisasi teks "
     "'YYYY-MM'; periode_tagihan array teks 'YYYY-MM' (pakai ANY). Status invoice Submit (belum "
-    "dibayar) atau Kliring (sudah dibayar); penerimaan adalah nilai_penerimaan invoice Kliring.",
+    "dibayar) atau Kliring (sudah dibayar); penerimaan adalah nilai_penerimaan invoice Kliring "
+    "(tanpa PPN; PPN di kolom nilai_ppn).",
     input_model=RunSqlInput,
     handler=run_sql,
     label="Query SQL",
