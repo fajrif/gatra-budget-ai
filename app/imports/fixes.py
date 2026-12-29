@@ -47,6 +47,7 @@ def find_fixes(template: Template, validation: Validation) -> dict[tuple[int, st
                 field == "tgl_bayar"
                 and message == KLIRING_WITHOUT_DATE
                 and not row.get("nilai_penerimaan")
+                and not row.get("nilai_ppn")
                 and not row.get("jenis_potongan")
             ):
                 patch = {"row": number, "field": "status", "value": "Submit"}

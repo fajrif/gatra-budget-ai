@@ -56,7 +56,10 @@ COST_OPERATION: Values = {
     "tanggal_transaksi": "2026-10-15",
     "jumlah": "250000",
 }
-KLIRING: Values = {"status": "Kliring", "tgl_bayar": "2026-10-20"}
+# nilai_ppn 0: the potongan cases are about a bill without PPN.
+KLIRING: Values = {"status": "Kliring", "tgl_bayar": "2026-10-20", "nilai_ppn": "0"}
+# The same bill paid with PPN included: the PPN cell is left to be computed.
+WITH_PPN: Values = KLIRING | {"nilai_ppn": None, "nilai": "9990000"}
 
 
 def problems(template: Template, base: Values, change: Values) -> list[tuple[str, str]]:
@@ -112,6 +115,25 @@ def problems(template: Template, base: Values, change: Values) -> list[tuple[str
             [("nilai_penerimaan", "tidak boleh melebihi nilai")],
         ),
         (KLIRING | {"nilai_penerimaan": "-5"}, [("nilai_penerimaan", "tidak boleh negatif")]),
+        ({"nilai_ppn": "0"}, []),
+        ({"nilai_ppn": "990"}, [("nilai_ppn", "hanya diisi bila status Kliring")]),
+        (WITH_PPN, []),
+        (WITH_PPN | {"nilai_penerimaan": "9000000"}, []),
+        (WITH_PPN | {"nilai_penerimaan": "8820000", "jenis_potongan": "PPh Badan"}, []),
+        (
+            WITH_PPN | {"nilai_penerimaan": "9990000"},
+            [
+                (
+                    "nilai_penerimaan",
+                    "diisi tanpa PPN (PPN 990000); kosongkan atau kurangi PPN, "
+                    "atau isi nilai_ppn 0 bila tanpa PPN",
+                )
+            ],
+        ),
+        (
+            KLIRING | {"nilai": "10000000", "nilai_ppn": "990000"},
+            [("nilai_ppn", "hanya untuk tagihan di bawah Rp 10.000.000")],
+        ),
     ],
 )
 def test_invoice_rules(change: Values, expected: list[tuple[str, str]]) -> None:

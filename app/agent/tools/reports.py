@@ -22,6 +22,8 @@ MONTHLY_FIGURES = (
     "total_pengeluaran",
     "tagihan",
     "penerimaan",
+    "ppn",
+    "penerimaan_ppn",
     "potongan",
     "manajemen_fee",
     "selisih",
@@ -56,7 +58,8 @@ async def get_monthly_report(ctx: ToolContext, args: MonthlyReportInput) -> dict
 GET_MONTHLY_REPORT = Tool(
     name="get_monthly_report",
     description="Laporan Tahunan per bulan (12 baris): pengeluaran proyek, beban operasional, "
-    "total pengeluaran, tagihan, penerimaan, potongan, manajemen fee, dan selisih (penerimaan "
+    "total pengeluaran, tagihan, penerimaan (tanpa PPN), ppn, penerimaan_ppn, potongan, "
+    "manajemen fee, dan selisih (penerimaan "
     "dikurangi total pengeluaran), beserta totalnya setahun. Angka sama dengan halaman Laporan "
     "Tahunan." + ADMIN_ONLY,
     input_model=MonthlyReportInput,
@@ -71,6 +74,7 @@ SUMMED = (
     "sisa_anggaran",
     "total_invoice",
     "total_penerimaan",
+    "total_ppn",
     "total_potongan",
     "total_outstanding",
     "total_manajemen_fee",
@@ -92,6 +96,7 @@ def _summary(item: dict[str, Any]) -> dict[str, Any]:
         "total_invoice": item["total_invoice"],
         "total_kliring": item["total_kliring"],
         "total_penerimaan": item["total_penerimaan"],
+        "total_ppn": item["total_ppn"],
         "total_potongan": item["total_potongan"],
         "total_outstanding": item["total_outstanding"],
         "total_manajemen_fee": item["total_manajemen_fee"],
@@ -120,7 +125,7 @@ async def get_projects_summary(ctx: ToolContext, args: ProjectsSummaryInput) -> 
 GET_PROJECTS_SUMMARY = Tool(
     name="get_projects_summary",
     description="Ringkasan anggaran per proyek: nilai pekerjaan, realisasi, sisa anggaran, "
-    "serapan (%), invoice, penerimaan, potongan, outstanding (belum dibayar), manajemen fee "
+    "serapan (%), invoice, penerimaan, PPN, potongan, outstanding (belum dibayar), manajemen fee "
     "dan profit margin, beserta totalnya." + ADMIN_ONLY,
     input_model=ProjectsSummaryInput,
     handler=get_projects_summary,

@@ -101,6 +101,7 @@ def test_every_data_row_becomes_a_template_row() -> None:
         "tgl_bayar": "2026-02-20",
         "nilai": "190000000",
         "nilai_penerimaan": None,
+        "nilai_ppn": None,
         "jenis_potongan": None,
         "manajemen_fee": None,
         "description": None,

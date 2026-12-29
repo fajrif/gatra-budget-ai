@@ -63,8 +63,12 @@ _HINTS = {
     ("invoices", "status"): "Submit belum dibayar, Kliring sudah dibayar",
     ("invoices", "metode_pembayaran"): "Kontrak tepat 1 bulan periode, SPR boleh beberapa",
     ("invoices", "tgl_bayar"): "hanya Kliring",
-    ("invoices", "nilai_penerimaan"): "hanya Kliring, kosong = sama dengan nilai",
-    ("invoices", "jenis_potongan"): "hanya bila nilai_penerimaan lebih kecil dari nilai",
+    ("invoices", "nilai_penerimaan"): "hanya Kliring, tanpa PPN, kosong = nilai dikurangi PPN",
+    (
+        "invoices",
+        "nilai_ppn",
+    ): "di bawah 10 juta, kosong = dihitung; konstanta 0 bila file tanpa PPN",
+    ("invoices", "jenis_potongan"): "hanya bila nilai_penerimaan + PPN lebih kecil dari nilai",
 }
 _ALWAYS_NEW = {"transactions", "cost_operations"}  # no key: every row is a new record
 

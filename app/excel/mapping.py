@@ -47,6 +47,7 @@ from app.excel.normalize import (
     normalize,
     to_text,
 )
+from app.excel.ppn import inclusive_ppn
 from app.excel.reader import Cell, Sheet
 from app.excel.templates import Field as TemplateField
 from app.excel.templates import Template
@@ -191,7 +192,7 @@ class FieldRule(BaseModel):
     only_if_short: bool = Field(
         default=False,
         description="Hanya untuk jenis_potongan: isi hanya di baris yang nilai_penerimaan-nya "
-        "lebih kecil dari nilai.",
+        "(ditambah PPN) lebih kecil dari nilai.",
     )
     value_map: dict[str, str] = Field(
         default_factory=dict,
@@ -413,17 +414,23 @@ def _check_computed(template: Template, rule: FieldRule, keys: list[str]) -> Non
         raise MappingError("{urut} hanya untuk kolom nomor")
 
 
+def _after(rule: FieldRule) -> set[str]:
+    """What must be worked out first: what the rule needs, and for only_if_short also the
+    PPN, when the file has it (it is not required)."""
+    return rule.needs() | ({"nilai_ppn"} if rule.only_if_short else set())
+
+
 def in_order(mapping: Mapping) -> list[FieldRule]:
     """The rules, each after the ones it is computed from."""
     ordered: list[FieldRule] = []
     waiting = list(mapping.fields)
     while waiting:
         pending = {rule.key for rule in waiting}
-        ready = [rule for rule in waiting if not rule.needs() & pending]
+        ready = [rule for rule in waiting if not _after(rule) & pending]
         if not ready:
             raise MappingError(f"Kolom saling bergantung: {', '.join(sorted(pending))}")
         ordered += ready
-        waiting = [rule for rule in waiting if rule.needs() & pending]
+        waiting = [rule for rule in waiting if _after(rule) & pending]
     return ordered
 
 
@@ -693,11 +700,13 @@ def _date_from(source: DateFrom, values: Values, unread: set[str]) -> str | None
 
 
 def _short(values: Values) -> bool:
-    """Whether less was received than billed, to the sen as the backend compares it."""
+    """Whether less was received (PPN included) than billed, to the sen like the backend."""
     billed, received = values.get("nilai"), values.get("nilai_penerimaan")
     if billed is None or received is None:
         return False
-    return round(Decimal(received), 2) < round(Decimal(billed), 2)
+    nilai, ppn = Decimal(billed), values.get("nilai_ppn")
+    paid = Decimal(received) + (Decimal(ppn) if ppn else inclusive_ppn(nilai))
+    return round(paid, 2) < round(nilai, 2)
 
 
 def number(rows: Iterable[Row], taken: Iterable[str]) -> list[Row]:
